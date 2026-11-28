@@ -90,16 +90,26 @@ fun refreshCoinNames(inventory: Inventory, currencies: List<Currency>): Int {
 }
 
 /**
+ * Whether [currency]'s coin item takes the currency's new name on a rename: it carries its own
+ * currency ID and its display name (colour codes aside) is the currency's current name.
+ */
+fun coinItemFollowsRename(currency: Currency): Boolean {
+    val item = currency.item
+    if (item.coinCurrencyId() != currency.id.value) return false
+    val displayName = item.displayNameOrNull() ?: return false
+    return ChatColor.stripColor(displayName) == currency.name
+}
+
+/**
  * The item [currency]'s coins should carry once it is renamed to [newName], or null when the item
  * is to stay as it is. The display name follows the currency's name only when it was that name
  * (its colour codes kept), and only for an item carrying the currency's own ID, since coins of an
  * item without one are recognised by their whole item data and would stop counting (#182).
  */
 fun renamedCoinItem(currency: Currency, newName: String): ItemStack? {
+    if (!coinItemFollowsRename(currency)) return null
     val item = currency.item
-    if (item.coinCurrencyId() != currency.id.value) return null
     val displayName = item.displayNameOrNull() ?: return null
-    if (ChatColor.stripColor(displayName) != currency.name) return null
     val renamed = item.clone()
     val meta = renamed.itemMeta ?: return null
     meta.setDisplayName(ChatColor.getLastColors(displayName) + newName)

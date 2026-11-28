@@ -1,5 +1,6 @@
 package com.dansplugins.currencies.currency
 
+import com.dansplugins.currencies.item.renamedCoinItem
 import com.dansplugins.factionsystem.failure.ServiceFailure
 import com.dansplugins.factionsystem.failure.ServiceFailureType.NOT_FOUND
 import com.dansplugins.factionsystem.failure.ServiceFailureType.RULES_VIOLATION
@@ -27,7 +28,8 @@ fun CurrencyService.stubUpdatesThroughSave(lookup: ((CurrencyId) -> Currency?)? 
     }
     every { service.rename(any(), any()) } answers {
         val newName = secondArg<String>()
-        service.update(currencyIdArg(firstArg())) { it.copy(name = newName) }
+        // Mirrors CurrencyService.rename, coin item rename included (#182).
+        service.update(currencyIdArg(firstArg())) { it.copy(name = newName, item = renamedCoinItem(it, newName) ?: it.item) }
     }
 }
 
