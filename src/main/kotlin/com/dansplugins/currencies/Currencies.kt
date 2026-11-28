@@ -82,8 +82,21 @@ class Currencies : JavaPlugin() {
             return
         }
 
+        // Checked before any connection is made, so a typo is reported as such rather than as a
+        // generic failure (or an IllegalArgumentException from deep inside jOOQ) later on.
+        val jdbcUrl: String
+        val dialect: SQLDialect?
+        try {
+            jdbcUrl = validateJdbcUrl(config.getString("database.url"))
+            dialect = parseDialect(config.getString("database.dialect"))
+        } catch (e: IllegalArgumentException) {
+            logger.severe("Currencies has been disabled: ${e.message} No currency or balance data was changed.")
+            isEnabled = false
+            return
+        }
+
         val dataSource = try {
-            openDataSource()
+            openDataSource(jdbcUrl)
         } catch (e: Throwable) {
             // Hikari fails fast: an unreachable database, wrong credentials or a malformed URL
             // throws here. Said plainly, rather than left to Bukkit's generic "Error occurred
@@ -99,7 +112,7 @@ class Currencies : JavaPlugin() {
         }
         this.dataSource = dataSource
         try {
-            initialize(dataSource)
+            initialize(dataSource, dialect)
         } catch (e: Throwable) {
             // Throwable, not Exception: a LinkageError from a Medieval Factions API change is an
             // Error, and must be reported and cleaned up the same way.
@@ -112,10 +125,10 @@ class Currencies : JavaPlugin() {
         }
     }
 
-    private fun openDataSource(): HikariDataSource {
+    private fun openDataSource(jdbcUrl: String): HikariDataSource {
         Class.forName("org.h2.Driver")
         val hikariConfig = HikariConfig()
-        hikariConfig.jdbcUrl = hardenJdbcUrl(config.getString("database.url") ?: "")
+        hikariConfig.jdbcUrl = hardenJdbcUrl(jdbcUrl)
         val databaseUsername = config.getString("database.username")
         if (databaseUsername != null) {
             hikariConfig.username = databaseUsername
@@ -148,7 +161,7 @@ class Currencies : JavaPlugin() {
         super.saveConfig()
     }
 
-    private fun initialize(dataSource: HikariDataSource) {
+    private fun initialize(dataSource: HikariDataSource, dialect: SQLDialect?) {
         val oldClassLoader = Thread.currentThread().contextClassLoader
         Thread.currentThread().contextClassLoader = classLoader
         try {
@@ -172,7 +185,6 @@ class Currencies : JavaPlugin() {
         System.setProperty("org.jooq.no-logo", "true")
         System.setProperty("org.jooq.no-tips", "true")
 
-        val dialect = config.getString("database.dialect")?.let(SQLDialect::valueOf)
         val jooqSettings = Settings().withRenderSchema(false)
         val dsl = DSL.using(
             dataSource,
@@ -324,6 +336,38 @@ class Currencies : JavaPlugin() {
          * setting together with `AUTO_SERVER=TRUE` (50100) — which the default URL uses so the
          * file can be shared — so such a URL, like every non-H2 URL, is returned unchanged.
          */
+        /** The `database.dialect` values that match a JDBC driver the plugin ships. */
+        val SUPPORTED_DIALECTS = listOf(SQLDialect.H2, SQLDialect.MARIADB, SQLDialect.MYSQL)
+
+        /**
+         * Reads `database.dialect`, ignoring case. Absent or blank keeps the old behaviour (jOOQ's
+         * default dialect). Anything that is not a jOOQ dialect is refused with a message naming the
+         * values to use, instead of the bare `IllegalArgumentException` `SQLDialect.valueOf` threw.
+         */
+        fun parseDialect(raw: String?): SQLDialect? {
+            if (raw.isNullOrBlank()) return null
+            val name = raw.trim()
+            return SQLDialect.values().firstOrNull { it.name.equals(name, ignoreCase = true) }
+                ?: throw IllegalArgumentException(
+                    "database.dialect in config.yml is '$name', which is not a database dialect. " +
+                        "Use one of: ${SUPPORTED_DIALECTS.joinToString { it.name }} (H2 for the default database)."
+                )
+        }
+
+        /** Checks that `database.url` is set and is a JDBC URL, and returns it trimmed. */
+        fun validateJdbcUrl(raw: String?): String {
+            val url = raw?.trim().orEmpty()
+            require(url.isNotEmpty()) {
+                "database.url in config.yml is empty. Set it to the database Medieval Factions uses " +
+                    "(the default is 'jdbc:h2:./medieval_factions_db;AUTO_SERVER=true;MODE=MYSQL;DATABASE_TO_UPPER=false')."
+            }
+            require(url.startsWith("jdbc:", ignoreCase = true)) {
+                "database.url in config.yml is '$url', which is not a JDBC URL; it must start with 'jdbc:' " +
+                    "(for example jdbc:h2:... or jdbc:mariadb://...)."
+            }
+            return url
+        }
+
         fun hardenJdbcUrl(url: String): String {
             if (!url.startsWith(H2_PREFIX, ignoreCase = true)) return url
             if (url.contains(CLOSE_ON_EXIT_SETTING, ignoreCase = true)) return url
