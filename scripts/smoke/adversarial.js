@@ -697,10 +697,12 @@ async function phaseItems () {
     await sleep(2000)
     await collectGround('Sam')
     const b1 = (await balances('sam')).doubloon || 0
-    const back = await rawOf('sam', 'gold_nugget')
-    return { pass: b1 === b0 && back === 5, detail: `Doubloon balance ${b0} -> ${b1}; ${back}/5 named nuggets handed back` }
+    // Dropped at Sam's feet, they may be picked up by whoever stands closest, so every player counts.
+    let back = 0
+    for (const who of Object.keys(NAMES)) back += await rawOf(who, 'gold_nugget')
+    return { pass: b1 === b0 && back === 5, detail: `Doubloon balance ${b0} -> ${b1}; ${back}/5 named nuggets handed back (to any player)` }
   })
-  await clearRaw('sam', 'gold_nugget')
+  for (const who of Object.keys(NAMES)) await clearRaw(who, 'gold_nugget')
 
   // 2. A real anvil: renaming a coin (must be refused) and naming a raw nugget "Doubloon".
   await rc(`setblock ${at(base)} minecraft:anvil`)
