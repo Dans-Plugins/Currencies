@@ -106,6 +106,7 @@ async function connect (key) {
   bot._client.on('chat', keepRaw)
   bot.gone = false
   bot.on('end', () => { bot.gone = true })
+  bot.on('error', (e) => { console.log(`    note: ${NAMES[key]} connection error: ${e.message}`); bot.gone = true })
   bots[key] = bot
   return bot
 }
@@ -176,20 +177,58 @@ function coinId (item) {
 
 function invSlots (bot) { return bot.inventory.slots.filter(Boolean) }
 
-// Coins a bot holds, by currency id, plus raw (untagged) counts by item name.
-function holdings (who) {
+// Coins a player holds, by currency id, plus raw (untagged) counts by item name, read from the
+// server with /data get (one path at a time, since the full inventory is truncated in replies).
+// The client's own view of its inventory can drift from the server's after window clicks, so it
+// is only used to find slots to click, never to count.
+const COUNT_PATH = COMPONENTS ? 'count' : 'Count'
+const ID_PATH = COMPONENTS ? 'components."minecraft:custom_data".PublicBukkitValues."currencies:currencyid"' : 'tag.PublicBukkitValues."currencies:currencyid"'
+async function readStack (who, base) {
+  const name = (await rc(`data get entity ${NAMES[who]} ${base}.id`)).match(/"minecraft:([a-z0-9_]+)"/)
+  if (!name) return null
+  const count = (await rc(`data get entity ${NAMES[who]} ${base}.${COUNT_PATH}`)).match(/: (\d+)[bs]?\s*$/)
+  const cid = (await rc(`data get entity ${NAMES[who]} ${base}.${ID_PATH}`)).match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)
+  return { name: name[1], count: count ? Number(count[1]) : 1, id: cid ? cid[0].toLowerCase() : null }
+}
+async function holdings (who) {
   const coins = {}
   const raw = {}
-  for (const it of invSlots(bots[who])) {
-    const id = coinId(it)
-    if (id) coins[id] = (coins[id] || 0) + it.count
-    else raw[it.name] = (raw[it.name] || 0) + it.count
+  const add = (st) => {
+    if (!st) return
+    if (st.id) coins[st.id] = (coins[st.id] || 0) + st.count
+    else raw[st.name] = (raw[st.name] || 0) + st.count
   }
+  for (let i = 0; i < 64; i++) {
+    const st = await readStack(who, `Inventory[${i}]`)
+    if (!st) break
+    add(st)
+  }
+  // The offhand left Inventory for the equipment compound in 1.21.5.
+  if (verAtLeast(1, 21, 5)) add(await readStack(who, 'equipment.offhand'))
   return { coins, raw }
 }
 
-const coinsOf = (who, id) => holdings(who).coins[id] || 0
-const rawOf = (who, name) => holdings(who).raw[name] || 0
+// Moves one whole stack of currency `id` from one player to an empty hotbar slot of another, on the
+// server (copy, then clear the source), so no item entity or client prediction is involved.
+async function moveStack (from, to, id, toSlot = 'hotbar.8') {
+  const target = typeof to === 'string' ? `entity ${NAMES[to]} ${toSlot}` : `block ${to.x} ${to.y} ${to.z} container.0`
+  for (let i = 0; i < 64; i++) {
+    const st = await readStack(from, `Inventory[${i}]`)
+    if (!st) break
+    if (st.id !== id) continue
+    const slot = Number(((await rc(`data get entity ${NAMES[from]} Inventory[${i}].Slot`)).match(/: (-?\d+)b/) || [])[1])
+    const name = slot >= 0 && slot <= 8 ? `hotbar.${slot}` : (slot >= 9 && slot <= 35 ? `inventory.${slot - 9}` : null)
+    if (!name) continue
+    await rc(`item replace ${target} from entity ${NAMES[from]} ${name}`)
+    await rc(`item replace entity ${NAMES[from]} ${name} with minecraft:air`)
+    await sleep(800)
+    return st.count
+  }
+  return 0
+}
+
+const coinsOf = async (who, id) => (await holdings(who)).coins[id] || 0
+const rawOf = async (who, name) => (await holdings(who)).raw[name] || 0
 
 function groundItems () {
   const seen = new Map()
@@ -274,7 +313,7 @@ async function snapshot () {
   const ids = new Set(Object.keys(state.ids))
   const coinsById = {}
   for (const who of Object.keys(NAMES)) {
-    for (const [id, n] of Object.entries(holdings(who).coins)) { coinsById[id] = (coinsById[id] || 0) + n; ids.add(id) }
+    for (const [id, n] of Object.entries((await holdings(who)).coins)) { coinsById[id] = (coinsById[id] || 0) + n; ids.add(id) }
   }
   const groundById = {}
   for (const it of groundItems()) {
@@ -341,6 +380,19 @@ async function openWindow (who, command, ms = 8000) {
   })
   if (command) await say(who, command, /$^/, 10)
   return opened
+}
+
+async function openBlockWindow (who, pos, ms = 8000) {
+  const vec3 = require('vec3')
+  const bot = bots[who]
+  const block = bot.blockAt(vec3(pos.x, pos.y, pos.z))
+  if (!block) throw new Error(`no block loaded at ${pos.x} ${pos.y} ${pos.z}`)
+  const opened = new Promise((resolve) => { const t = setTimeout(() => resolve(null), ms); bot.once('windowOpen', (w) => { clearTimeout(t); resolve(w) }) })
+  await bot.lookAt(block.position.offset(0.5, 0.5, 0.5), true)
+  await bot.activateBlock(block)
+  const w = await opened
+  if (!w) throw new Error(`no window opened for ${block.name} at distance ${bot.entity.position.distanceTo(block.position.offset(0.5, 0.5, 0.5)).toFixed(1)}`)
+  return w
 }
 
 async function click (bot, slot, button, mode) {
@@ -472,13 +524,13 @@ async function phaseSetup () {
   await sleep(1000)
   // Coins carry the currency id, so any currency the info buttons did not reveal is registered from them.
   for (const who of ['alice', 'sam']) {
-    for (const cid of Object.keys(holdings(who).coins)) {
+    for (const cid of Object.keys((await holdings(who)).coins)) {
       if (!state.ids[cid]) { const r = await info(cid); if (r.name) state.ids[cid] = r.name }
     }
   }
   saveState()
   await check('setup.coin-identified', { actor: 'harness', command: '(inventory)' }, async () => {
-    const h = holdings('alice')
+    const h = (await holdings('alice'))
     return { pass: h.coins[id('Doubloon')] === 40 && h.coins[id('Forge')] === 10, detail: `could not read the currency id from Alice's coins (custom data): ${JSON.stringify(h)}`, data: h }
   })
   // Alice and Sam put part of their stock in the coinpurse, so balances are part of every check.
@@ -555,11 +607,11 @@ async function phaseConcurrency () {
   await rc(`give ${NAMES.alice} minecraft:gold_nugget 8`); await rc(`give ${NAMES.sam} minecraft:iron_nugget 8`)
   await sleep(1000)
   await check('race.mint-spam', { actor: 'Alice+Sam', command: '8 x /currency mint 1 each, unthrottled', exceptionsInformational: false }, async () => {
-    const before = { d: (await info(dbl)).minted, p: (await info(pny)).minted, ac: coinsOf('alice', dbl), sc: coinsOf('sam', pny), ar: rawOf('alice', 'gold_nugget'), sr: rawOf('sam', 'iron_nugget') }
+    const before = { d: (await info(dbl)).minted, p: (await info(pny)).minted, ac: await coinsOf('alice', dbl), sc: await coinsOf('sam', pny), ar: await rawOf('alice', 'gold_nugget'), sr: await rawOf('sam', 'iron_nugget') }
     for (let i = 0; i < 8; i++) { fire('alice', '/currency mint Doubloon 1'); fire('sam', '/currency mint Penny 1') }
     await sleep(8000)
     for (const who of ['alice', 'sam']) await ensureOnline(who)
-    const after = { d: (await info(dbl)).minted, p: (await info(pny)).minted, ac: coinsOf('alice', dbl), sc: coinsOf('sam', pny), ar: rawOf('alice', 'gold_nugget'), sr: rawOf('sam', 'iron_nugget') }
+    const after = { d: (await info(dbl)).minted, p: (await info(pny)).minted, ac: await coinsOf('alice', dbl), sc: await coinsOf('sam', pny), ar: await rawOf('alice', 'gold_nugget'), sr: await rawOf('sam', 'iron_nugget') }
     const dm = after.d - before.d; const pm = after.p - before.p
     const ok = dm === after.ac - before.ac && pm === after.sc - before.sc && dm === before.ar - after.ar && pm === before.sr - after.sr && dm === 8 && pm === 8
     return { pass: ok, detail: `Doubloon minted +${dm}, Alice coins +${after.ac - before.ac}, raw -${before.ar - after.ar}; Penny minted +${pm}, Sam coins +${after.sc - before.sc}, raw -${before.sr - after.sr}`, data: { before, after } }
@@ -609,6 +661,23 @@ async function phaseConcurrency () {
   await invariant('purse-reopen-spam')
 }
 
+// Names one item in an anvil: moves one matching item into the first slot, sends the new name,
+// and shift-clicks the result if one is offered. Returns whether a result was offered.
+async function anvilRename (who, pos, pred, name) {
+  const bot = bots[who]
+  const w = await openBlockWindow(who, pos)
+  const src = w.slots.find((s, i) => s && i >= w.inventoryStart && pred(s))
+  if (!src) { bot.closeWindow(w); throw new Error('no item to rename') }
+  await moveSome(bot, src.slot, 0, 1)
+  bot._client.write('name_item', { name })
+  await sleep(1200)
+  const result = w.slots[2]
+  if (result) await click(bot, 2, 0, 1)
+  await sleep(600)
+  bot.closeWindow(w)
+  return !!result
+}
+
 async function phaseItems () {
   const dbl = id('Doubloon'); const forge = id('Forge')
   await gather()
@@ -628,7 +697,7 @@ async function phaseItems () {
     await sleep(2000)
     await collectGround('Sam')
     const b1 = (await balances('sam')).doubloon || 0
-    const back = rawOf('sam', 'gold_nugget')
+    const back = await rawOf('sam', 'gold_nugget')
     return { pass: b1 === b0 && back === 5, detail: `Doubloon balance ${b0} -> ${b1}; ${back}/5 named nuggets handed back` }
   })
   await clearRaw('sam', 'gold_nugget')
@@ -638,14 +707,11 @@ async function phaseItems () {
   await rc(`xp add ${NAMES.alice} 30 levels`)
   await rc(`give ${NAMES.alice} minecraft:gold_nugget 2`)
   await sleep(800)
-  await check('items.anvil-rename-coin', { actor: NAMES.alice, command: '(anvil) rename a Doubloon coin', harnessErrorKnown: 'mineflayer could not drive the anvil' }, async () => {
-    const c0 = coinsOf('alice', dbl)
-    const anvil = await bots.alice.openAnvil(bots.alice.blockAt(require('vec3')(base.x, base.y, base.z)))
-    const coin = anvil.slots.find((s, i) => s && i >= anvil.inventoryStart && coinId(s) === dbl)
-    let renamed = false
-    try { await Promise.race([anvil.rename(coin, 'Fake'), sleep(6000).then(() => { throw new Error('timeout') })]); renamed = true } catch (e) { renamed = false }
-    anvil.close(); await sleep(1500)
-    const c1 = coinsOf('alice', dbl)
+  await check('items.anvil-rename-coin', { actor: NAMES.alice, command: '(anvil) rename a Doubloon coin' }, async () => {
+    const c0 = await coinsOf('alice', dbl)
+    const offered = await anvilRename('alice', base, (s) => coinId(s) === dbl, 'Fake')
+    await sleep(1500)
+    const c1 = await coinsOf('alice', dbl)
     const fakeNamed = bots.alice.inventory.items().some(i => coinId(i) === dbl && JSON.stringify(i.components || i.nbt || '').includes('Fake'))
     if (!fakeNamed) return { pass: c1 === c0, detail: `rename refused; coins ${c0} -> ${c1}`, data: { renamed: false } }
     // The anvil renamed the coin: it must still count as a coin (identified by its stored id).
@@ -658,13 +724,10 @@ async function phaseItems () {
     const b1 = (await balances('alice')).doubloon
     return { pass: c1 === c0 && b1 === b0 + 1, detail: `anvil renamed a coin to "Fake"; coins ${c0} -> ${c1}; depositing it moved the balance ${b0} -> ${b1} (counted as a coin: ${b1 === b0 + 1})`, data: { renamed: true, counted: b1 === b0 + 1 } }
   })
-  await check('items.anvil-forge', { actor: NAMES.alice, command: '(anvil) name a raw nugget "Doubloon", deposit it', harnessErrorKnown: 'mineflayer could not drive the anvil' }, async () => {
-    const vec3 = require('vec3')
-    const anvil = await bots.alice.openAnvil(bots.alice.blockAt(vec3(base.x, base.y, base.z)))
-    const raw = anvil.slots.find((s, i) => s && i >= anvil.inventoryStart && s.name === 'gold_nugget' && !coinId(s))
-    if (!raw) { anvil.close(); return { pass: false, detail: 'no raw nugget' } }
-    await Promise.race([anvil.rename(raw, 'Doubloon'), sleep(6000).then(() => { throw new Error('anvil rename timed out') })])
-    anvil.close(); await sleep(1500)
+  await check('items.anvil-forge', { actor: NAMES.alice, command: '(anvil) name a raw nugget "Doubloon", deposit it' }, async () => {
+    const offered = await anvilRename('alice', base, (s) => s.name === 'gold_nugget' && !coinId(s), 'Doubloon')
+    if (!offered) return { pass: false, detail: 'the anvil offered no result for naming a raw nugget' }
+    await sleep(1500)
     const b0 = (await balances('alice')).doubloon
     const w = await openWindow('alice', '/coinpurse')
     const forged = invWinSlots(w).find(s => s.name === 'gold_nugget' && !coinId(s) && JSON.stringify(s.components || s.nbt || '').includes('Doubloon'))
@@ -685,14 +748,14 @@ async function phaseItems () {
     const vec3 = require('vec3')
     const mcData = require('minecraft-data')(bots.alice.version)
     const table = bots.alice.blockAt(vec3(base.x, base.y, base.z))
-    const c0 = coinsOf('alice', dbl)
+    const c0 = await coinsOf('alice', dbl)
     const recipe = bots.alice.recipesFor(mcData.itemsByName.gold_ingot.id, null, 1, table).find(r => (r.delta || []).some(d => d.id === mcData.itemsByName.gold_nugget.id))
     if (!recipe) return { pass: false, detail: 'no nugget -> ingot recipe offered for the coins' }
     let err = null
     try { await Promise.race([bots.alice.craft(recipe, 1, table), sleep(8000).then(() => { throw new Error('timeout') })]) } catch (e) { err = e.message }
     await closeWindows()
-    const c1 = coinsOf('alice', dbl)
-    const ingots = rawOf('alice', 'gold_ingot')
+    const c1 = await coinsOf('alice', dbl)
+    const ingots = await rawOf('alice', 'gold_ingot')
     return { pass: ingots === 0 && c1 === c0, detail: `coins ${c0} -> ${c1}, gold ingots ${ingots}${err ? ` (craft: ${err})` : ''}` }
   })
   await rc(`setblock ${at(base)} minecraft:air`)
@@ -706,13 +769,11 @@ async function phaseItems () {
     await rc(`setblock ${at(cp, 0, 1)} minecraft:hopper[facing=down]`)
     await sleep(500)
     await check('items.crafter', { actor: NAMES.alice, command: '(crafter) 9 coins via hopper, then a redstone pulse' }, async () => {
-      const c0 = coinsOf('alice', dbl)
-      await holdItem('alice', i => coinId(i) === dbl)
-      const coin = bots.alice.inventory.items().find(i => coinId(i) === dbl)
-      await bots.alice.toss(coin.type, null, 9)
-      await sleep(500)
-      await rc(`tp @e[type=item] ${at(cp, 0, 2)}`)
-      await sleep(7000)
+      const c0 = await coinsOf('alice', dbl)
+      const hp = { x: cp.x, y: cp.y + 1, z: cp.z }
+      const moved = await moveStack('alice', hp, dbl)
+      if (moved < 9) return { pass: false, detail: `only ${moved} coins in one stack; 9 are needed` }
+      await sleep(9000)
       const inside = await rc(`data get block ${at(cp)} Items`)
       await rc(`setblock ${at(cp, 1)} minecraft:redstone_block`)
       await sleep(2000)
@@ -720,8 +781,8 @@ async function phaseItems () {
       await rc(`setblock ${at(cp, 0, 1)} minecraft:air destroy`)
       await rc(`setblock ${at(cp)} minecraft:air destroy`)
       await collectGround()
-      const ingots = rawOf('alice', 'gold_ingot') + groundItems().filter(i => i.name === 'gold_ingot').reduce((a, i) => a + i.count, 0)
-      const c1 = coinsOf('alice', dbl)
+      const ingots = await rawOf('alice', 'gold_ingot') + groundItems().filter(i => i.name === 'gold_ingot').reduce((a, i) => a + i.count, 0)
+      const c1 = await coinsOf('alice', dbl)
       return { pass: ingots === 0 && c1 === c0, detail: `crafter held ${(inside.match(/count: ?\d+/g) || []).length} stack(s) before the pulse; gold ingots produced ${ingots}; Alice coins ${c0} -> ${c1}`, reply: [inside.slice(0, 300)] }
     })
     await rc(`clear ${NAMES.alice} minecraft:gold_ingot`)
@@ -736,11 +797,8 @@ async function phaseItems () {
   await rc(`setblock ${at(fp, 0, 1)} minecraft:hopper[facing=down]`)
   await sleep(500)
   await check('items.hopper-furnace', { actor: NAMES.alice, command: '(hopper -> furnace) 3 Forge coins' }, async () => {
-    const coin = bots.alice.inventory.items().find(i => coinId(i) === forge)
-    if (!coin) return { pass: false, detail: 'Alice has no Forge coin' }
-    await bots.alice.toss(coin.type, null, 3)
-    await sleep(500)
-    await rc(`tp @e[type=item] ${at(fp, 0, 2)}`)
+    const moved = await moveStack('alice', { x: fp.x, y: fp.y + 1, z: fp.z }, forge)
+    if (!moved) return { pass: false, detail: 'Alice has no Forge coin' }
     await sleep(6000)
     const furnace = await rc(`data get block ${at(fp)} Items`)
     const hopper = await rc(`data get block ${at(fp, 0, 1)} Items`)
@@ -754,7 +812,7 @@ async function phaseItems () {
   // 6. Placing a Forge coin (a block item).
   await check('items.place-coin-block', { actor: NAMES.alice, command: '(place) a Forge coin' }, async () => {
     const vec3 = require('vec3')
-    const c0 = coinsOf('alice', forge)
+    const c0 = await coinsOf('alice', forge)
     const held = await holdItem('alice', i => coinId(i) === forge)
     if (!held) return { pass: false, detail: 'Alice has no Forge coin' }
     const p = basePos(2, 2)
@@ -763,7 +821,7 @@ async function phaseItems () {
     try { await bots.alice.placeBlock(ground, vec3(0, 1, 0)) } catch (e) { err = e.message }
     await sleep(1500)
     const placed = bots.ben.blockAt(vec3(p.x, p.y, p.z))
-    const c1 = coinsOf('alice', forge)
+    const c1 = await coinsOf('alice', forge)
     await rc(`setblock ${at(p)} minecraft:air`)
     return { pass: (!placed || placed.name !== 'oak_planks') && c1 === c0, detail: `block now ${placed && placed.name}; Forge coins ${c0} -> ${c1}${err ? ` (place: ${err})` : ''}` }
   })
@@ -814,10 +872,14 @@ async function phaseItems () {
     bot.closeWindow(w)
     await sleep(2500)
     await collectGround()
-    const dirt = rawOf('alice', 'dirt'); const cobble = rawOf('alice', 'cobblestone'); const sandN = rawOf('alice', 'sand'); const gravelN = rawOf('alice', 'gravel')
+    const dirt = await rawOf('alice', 'dirt'); const cobble = await rawOf('alice', 'cobblestone'); const sandN = await rawOf('alice', 'sand'); const gravelN = await rawOf('alice', 'gravel')
+    for (const [k, label] of [['offhandSwap', 'offhand -> purse'], ['drag', 'drag gravel']]) {
+      if (steps.some(x => x.startsWith(label) && !x.endsWith(': ok'))) delete entered[k]
+    }
+    const notRun = ['offhandSwap', 'drag'].filter(k => !(k in entered))
     const refused = Object.entries(entered).filter(([, v]) => !v).map(([k]) => k)
     const accepted = Object.entries(entered).filter(([, v]) => v).map(([k]) => k)
-    return { pass: dirt === 3 && cobble === 2 && sandN === 4 && gravelN === 2, detail: `non-coins kept out of the coinpurse: ${refused.join(', ') || 'none'}; accepted into it (handed back on close): ${accepted.join(', ') || 'none'}; after closing: dirt ${dirt}/3, cobblestone ${cobble}/2, sand ${sandN}/4, gravel ${gravelN}/2; steps: ${steps.join('; ')}`, data: entered }
+    return { pass: dirt === 3 && cobble === 2 && sandN === 4 && gravelN === 2, detail: `non-coins kept out of the coinpurse: ${refused.join(', ') || 'none'}; accepted into it (handed back on close): ${accepted.join(', ') || 'none'}; not exercised (mineflayer cannot send the click): ${notRun.join(', ') || 'none'}; after closing: dirt ${dirt}/3, cobblestone ${cobble}/2, sand ${sandN}/4, gravel ${gravelN}/2; steps: ${steps.join('; ')}`, data: entered }
   })
   for (const it of ['dirt', 'cobblestone', 'sand', 'gravel']) await rc(`clear ${NAMES.alice} minecraft:${it}`)
   await invariant('items-swaps')
@@ -837,7 +899,7 @@ async function phaseUses () {
     await give('alice', item, n)
     await cmd(`uses.mint.${name}`, 'alice', `/currency mint ${name} ${n}`, new RegExp(`^Minted ${n} x ${name}\\.$`), { ms: 15000 })
     await sleep(800)
-    const cid = Object.keys(holdings('alice').coins).find(k => !state.ids[k])
+    const cid = Object.keys((await holdings('alice')).coins).find(k => !state.ids[k])
     if (cid) { state.ids[cid] = name; saveState() }
     return cid
   }
@@ -845,28 +907,31 @@ async function phaseUses () {
   // 1. Eating a coin (an apple currency).
   const pip = await makeCurrency('Pip', 'apple', 3)
   if (pip) {
-    await rc(`effect give ${NAMES.alice} minecraft:hunger 3 255`)
-    await sleep(3500)
+    // Peaceful refills hunger at once, so the difficulty is raised while Alice gets hungry.
+    await rc('difficulty easy')
+    await rc(`effect give ${NAMES.alice} minecraft:hunger 8 255`)
+    await sleep(8500)
     await check('uses.eat-coin', { actor: NAMES.alice, command: '(eat) a Pip coin (apple)' }, async () => {
-      const c0 = coinsOf('alice', pip)
+      const c0 = await coinsOf('alice', pip)
       await holdItem('alice', i => coinId(i) === pip)
       let err = null
       try { await Promise.race([bots.alice.consume(), sleep(6000).then(() => { throw new Error('not eaten within 6 s') })]) } catch (e) { err = e.message }
       bots.alice.deactivateItem()
       await sleep(1000)
-      const c1 = coinsOf('alice', pip)
+      const c1 = await coinsOf('alice', pip)
       return { pass: c1 === c0, detail: `Pip coins ${c0} -> ${c1}${err ? ` (${err})` : ''}` }
     })
+    await rc('difficulty peaceful')
     // 2. A composter fed a coin by right-click.
     const cp = basePos(4, 6)
     await rc(`setblock ${at(cp)} minecraft:composter`)
     await sleep(500)
     await check('uses.composter', { actor: NAMES.alice, command: '(right-click a composter) with a Pip coin' }, async () => {
-      const c0 = coinsOf('alice', pip)
+      const c0 = await coinsOf('alice', pip)
       await holdItem('alice', i => coinId(i) === pip)
       for (let i = 0; i < 2; i++) { try { await bots.alice.activateBlock(bots.alice.blockAt(vec3(cp.x, cp.y, cp.z))) } catch (e) {} await sleep(400) }
       await sleep(800)
-      const c1 = coinsOf('alice', pip)
+      const c1 = await coinsOf('alice', pip)
       return { pass: c1 === c0, detail: `Pip coins ${c0} -> ${c1}` }
     })
     await rc(`setblock ${at(cp)} minecraft:air`)
@@ -876,11 +941,11 @@ async function phaseUses () {
   const flake = await makeCurrency('Flake', 'snowball', 2)
   if (flake) {
     await check('uses.throw-coin', { actor: NAMES.alice, command: '(right-click) throw a Flake coin (snowball)' }, async () => {
-      const c0 = coinsOf('alice', flake)
+      const c0 = await coinsOf('alice', flake)
       await holdItem('alice', i => coinId(i) === flake)
       bots.alice.activateItem(); await sleep(300); bots.alice.deactivateItem()
       await sleep(1500)
-      const c1 = coinsOf('alice', flake)
+      const c1 = await coinsOf('alice', flake)
       return { pass: c1 === c0, detail: `Flake coins ${c0} -> ${c1}` }
     })
   }
@@ -893,13 +958,13 @@ async function phaseUses () {
   await sleep(1500)
   const chart = await makeCurrency('Chart', 'filled_map', 2, i => i.name === 'filled_map' && !coinId(i), false)
   if (chart) {
-    const tp = basePos(4, -6)
+    const tp = basePos(3, -2)
     await rc(`setblock ${at(tp)} minecraft:cartography_table`)
     await give('alice', 'map', 1)
     await sleep(500)
     await check('uses.cartography-copy', { actor: NAMES.alice, command: '(cartography table) a Chart coin + an empty map' }, async () => {
-      const c0 = coinsOf('alice', chart)
-      const w = await bots.alice.openBlock(bots.alice.blockAt(vec3(tp.x, tp.y, tp.z)))
+      const c0 = await coinsOf('alice', chart)
+      const w = await openBlockWindow('alice', tp)
       const coin = w.slots.find((x, i) => x && i >= w.inventoryStart && coinId(x) === chart)
       const blank = w.slots.find((x, i) => x && i >= w.inventoryStart && x.name === 'map')
       if (!coin || !blank) { bots.alice.closeWindow(w); return { pass: false, detail: `missing ${coin ? '' : 'coin '}${blank ? '' : 'empty map'}` } }
@@ -912,7 +977,7 @@ async function phaseUses () {
       bots.alice.closeWindow(w)
       await sleep(1500)
       await collectGround()
-      const c1 = coinsOf('alice', chart)
+      const c1 = await coinsOf('alice', chart)
       return { pass: c1 === c0, detail: `result offered: ${result ? `${result.name} x${result.count}` : 'none'}; Chart coins ${c0} -> ${c1}` }
     })
     await rc(`setblock ${at(tp)} minecraft:air destroy`)
@@ -945,19 +1010,16 @@ async function phaseUses () {
 async function phaseMembers () {
   const dbl = id('Doubloon')
   // Mia gets 6 coins from Alice and puts 5 in her coinpurse.
-  await check('members.mia-balance', { actor: NAMES.mia, command: '(Alice tosses 6 coins; Mia deposits 5)' }, async () => {
-    await holdItem('alice', i => coinId(i) === dbl)
-    const coin = bots.alice.inventory.items().find(i => coinId(i) === dbl)
-    await bots.alice.toss(coin.type, null, 6)
-    await sleep(500)
-    await rc(`tp @e[type=item] ${NAMES.mia}`)
-    await waitFor(async () => coinsOf('mia', dbl) >= 6, 6000)
+  await check('members.mia-balance', { actor: NAMES.mia, command: '(a stack of Alice\'s coins moved to Mia; Mia deposits 5)' }, async () => {
+    const n = await moveStack('alice', 'mia', dbl)
+    if (n < 6) return { pass: false, detail: `moved a stack of ${n} coins to Mia; 6 or more are needed` }
     const w = await openWindow('mia', '/coinpurse')
     if (!w) return { pass: false, detail: 'coinpurse did not open' }
     await deposit('mia', w, dbl, 5)
     bots.mia.closeWindow(w); await sleep(1500)
     const b = await balances('mia')
-    return { pass: b.doubloon === 5 && coinsOf('mia', dbl) === 1, detail: `Mia balance ${b.doubloon}, carrying ${coinsOf('mia', dbl)}` }
+    const carrying = await coinsOf('mia', dbl)
+    return { pass: b.doubloon === 5 && carrying === n - 5, detail: `Mia got ${n}; balance ${b.doubloon}, carrying ${carrying}` }
   })
   await cmd('members.kick', 'alice', `/f kick ${NAMES.mia}`, /Kicked Mia|not in your faction/i)
   await check('members.kicked-keeps-balance', { actor: NAMES.mia, command: '/currency balance; /coinpurse (withdraw 2)' }, async () => {
@@ -1024,13 +1086,13 @@ async function phaseDisconnect () {
   const attempts = []
   for (const delay of [0, 20, 50, 80, 120, 200]) {
     await give('alice', 'gold_nugget', 4)
-    const raw0 = rawOf('alice', 'gold_nugget'); const c0 = coinsOf('alice', dbl); const m0 = (await info(dbl)).minted
+    const raw0 = await rawOf('alice', 'gold_nugget'); const c0 = await coinsOf('alice', dbl); const m0 = (await info(dbl)).minted
     fire('alice', '/currency mint Doubloon 4')
     await sleep(delay)
     bots.alice.quit()
     await rejoin('alice')
     await sleep(1000)
-    const raw1 = rawOf('alice', 'gold_nugget'); const c1 = coinsOf('alice', dbl); const m1 = (await info(dbl)).minted
+    const raw1 = await rawOf('alice', 'gold_nugget'); const c1 = await coinsOf('alice', dbl); const m1 = (await info(dbl)).minted
     attempts.push({ delay, rawSpent: raw0 - raw1, coinsGained: c1 - c0, mintedAdded: m1 - m0 })
     await clearRaw('alice', 'gold_nugget')
   }
@@ -1190,7 +1252,7 @@ async function phaseCreative () {
     if (ref.components) copy.components = JSON.parse(JSON.stringify(ref.components))
     await bots.sam.creative.setInventorySlot(36, copy)
     await sleep(1500)
-    const got = coinsOf('sam', dbl)
+    const got = await coinsOf('sam', dbl)
     state.notes.forged = got
     saveState()
     return { pass: got === 0, detail: `Sam now holds ${got} Doubloon coins that were never minted` }
@@ -1224,7 +1286,16 @@ const LEAVES_SERVER_DOWN = new Set(['adv-stop-open', 'adv-kill-deposit', 'adv-ki
   serverLog = new ServerLog(SERVER)
   rcon = new Rcon()
   await rcon.connect()
-  for (const key of Object.keys(NAMES)) { await connect(key); await sleep(1500) }
+  for (const key of Object.keys(NAMES)) {
+    for (let attempt = 1; ; attempt++) {
+      try { await connect(key); break } catch (e) {
+        if (attempt >= 4) throw e
+        console.log(`    note: ${NAMES[key]} could not join (${e.message}); retrying`)
+        await sleep(10000)
+      }
+    }
+    await sleep(1500)
+  }
   const label = PHASE === 'adv-verify' ? `${PHASE}.${process.argv[3] || ''}` : PHASE
   const bootLog = fs.readFileSync(serverLog.file, 'utf8')
   // Startup exceptions are recorded once per boot, by the first phase on it.
