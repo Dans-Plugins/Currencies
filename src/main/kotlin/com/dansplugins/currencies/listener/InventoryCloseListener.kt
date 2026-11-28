@@ -18,6 +18,7 @@ import org.bukkit.event.Listener
 import org.bukkit.event.inventory.InventoryCloseEvent
 import org.bukkit.inventory.ItemStack
 import java.util.logging.Level.SEVERE
+import java.util.logging.Level.WARNING
 
 class InventoryCloseListener(private val plugin: Currencies) : Listener {
 
@@ -29,20 +30,55 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
         if (player !is Player) return
         // Copied here on the main thread, so the async save never reads a live inventory's stacks.
         val items = event.inventory.contents.filterNotNull().map { it.clone() }
-        val playerUuid = player.uniqueId
-        plugin.coinpurseSaves.begin(playerUuid)
         if (!plugin.isEnabled) {
-            // While the plugin disables no task can be scheduled, so the save is made here and now.
-            saveCoinpurse(player, items, dropOnMainThread = false)
+            // Bukkit skips a disabled plugin's handlers, so this is not normally reached while the
+            // plugin disables: Currencies.onDisable saves open coinpurses through saveNow instead.
+            saveNow(player, items)
             return
         }
+        val playerUuid = player.uniqueId
+        plugin.coinpurseSaves.begin(playerUuid)
         try {
             plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
                 saveCoinpurse(player, items, dropOnMainThread = true)
+                savePlayerData(player)
             })
         } catch (e: Exception) {
             plugin.coinpurseSaves.end(playerUuid)
             throw e
+        }
+    }
+
+    /**
+     * Saves [items], the contents of [player]'s coinpurse, as their balances on the calling thread,
+     * dropping anything that is not a coin at the player's feet. Used while the plugin disables,
+     * when no task can be scheduled and this listener no longer receives events.
+     */
+    fun saveNow(player: Player, items: List<ItemStack>) {
+        plugin.coinpurseSaves.begin(player.uniqueId)
+        saveCoinpurse(player, items, dropOnMainThread = false)
+    }
+
+    /**
+     * Writes the player's data (inventory included) to disk right after the coinpurse's balances
+     * are committed. The two live in different stores: the balance in the database at once, the
+     * inventory only when the server next saves player data. A crash in between used to give back
+     * coins just put into the coinpurse, since the stale inventory still held them. This narrows
+     * that window to the moment between the two writes. It always writes the inventory as it is
+     * now, never an older copy, so it cannot overwrite newer data.
+     */
+    private fun savePlayerData(player: Player) {
+        try {
+            plugin.server.scheduler.runTask(plugin, Runnable {
+                if (!player.isOnline) return@Runnable // a player who left was saved on quit
+                try {
+                    player.saveData()
+                } catch (e: Exception) {
+                    plugin.logger.log(WARNING, "Failed to save the player data of ${player.name} after their coinpurse closed: ${e.message}", e)
+                }
+            })
+        } catch (e: Exception) {
+            // The plugin was disabled meanwhile; the server saves player data as it stops.
         }
     }
 

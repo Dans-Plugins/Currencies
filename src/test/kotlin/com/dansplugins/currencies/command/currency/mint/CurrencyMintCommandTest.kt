@@ -1,5 +1,8 @@
 package com.dansplugins.currencies.command.currency.mint
 
+import com.dansplugins.currencies.balance.Balance
+import com.dansplugins.currencies.coinpurse.CoinpurseSaves
+import org.bukkit.World
 import com.dansplugins.currencies.currency.CurrencyStatus
 import com.dansplugins.currencies.currency.CurrencyUpdateRefusedException
 import com.dansplugins.currencies.persistence.WritesInFlight
@@ -91,6 +94,7 @@ class CurrencyMintCommandTest {
     }
 
     private fun player(permitted: Boolean = true) = mockk<Player>(relaxed = true) {
+        every { isOnline } returns true
         every { hasPermission("currencies.mint") } returns permitted
         every { uniqueId } returns playerUuid
         every { inventory } returns this@CurrencyMintCommandTest.inventory
@@ -633,6 +637,127 @@ class CurrencyMintCommandTest {
         messagesSentBy(player(), "Gold", "1")
         assertFalse(idleDuringSave, "the mint was not counted as in flight while it was saved")
         assertTrue(inFlight.isIdle)
+    }
+
+    /**
+     * Live-tested: a player who disconnected before the item cost was taken had it taken from a
+     * Player object whose data was already saved, so the items stayed while the minted total rose.
+     */
+    @Test
+    fun `a player who leaves before the cost is taken loses nothing and nothing is recorded`() {
+        config(itemCostEnabled = true)
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        val sender = player()
+        every { sender.isOnline } returns false
+        every { inventory.containsAtLeast(any(), 4) } returns true
+        messagesSentBy(sender, "Gold", "4")
+        verify(exactly = 0) { inventory.removeItem(*anyVararg()) }
+        verify(exactly = 0) { currencyService.save(any()) }
+        verify(exactly = 0) { inventory.addItem(*anyVararg()) }
+    }
+
+    /**
+     * Live-tested: a player who disconnected after the items were taken but before the coins were
+     * handed over got the coins put into a stale Player object and lost them. They now go into the
+     * player's stored coinpurse balance, and the coinpurse cannot open until they have.
+     */
+    @Test
+    fun `coins minted for a player who left after the cost was taken are added to their coinpurse balance`() {
+        config(itemCostEnabled = true)
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        val saves = CoinpurseSaves()
+        every { plugin.coinpurseSaves } returns saves
+        val sender = player()
+        every { sender.isOnline } returnsMany listOf(true, false)
+        every { plugin.server.getPlayer(playerUuid) } returns null
+        every { inventory.containsAtLeast(any(), 4) } returns true
+        every { inventory.removeItem(*anyVararg()) } returns hashMapOf()
+        val balanceService = plugin.services.balanceService
+        val playerId = MfPlayerId(playerUuid.toString())
+        every { balanceService.getBalance(playerId, gold.id) } returns Balance(playerId, gold.id, version = 3, balance = 10)
+        var savingDuringCredit = false
+        every { balanceService.save(any()) } answers {
+            savingDuringCredit = saves.isSaving(playerUuid)
+            Success(firstArg())
+        }
+
+        messagesSentBy(sender, "Gold", "4")
+
+        verify(exactly = 1) { inventory.removeItem(*anyVararg()) }
+        verify(exactly = 0) { inventory.addItem(*anyVararg()) }
+        assertEquals(gold.amount + 4, savedCurrency().amount)
+        verify(exactly = 1) { balanceService.save(Balance(playerId, gold.id, version = 3, balance = 14)) }
+        assertTrue(savingDuringCredit, "the coinpurse could have been opened before the coins were added")
+        assertFalse(saves.isSaving(playerUuid))
+    }
+
+    @Test
+    fun `coins for a player with no stored balance start one, retrying a conflict`() {
+        config()
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        val sender = player()
+        every { sender.isOnline } returnsMany listOf(true, false)
+        every { plugin.server.getPlayer(playerUuid) } returns null
+        val balanceService = plugin.services.balanceService
+        val playerId = MfPlayerId(playerUuid.toString())
+        every { balanceService.getBalance(playerId, gold.id) } returnsMany listOf(null, Balance(playerId, gold.id, version = 1, balance = 2))
+        every { balanceService.save(match { it.version == 0 }) } returns
+            Failure(ServiceFailure(CONFLICT, "Invalid version: 0", Exception("Invalid version")))
+        every { balanceService.save(match { it.version == 1 }) } answers { Success(firstArg()) }
+
+        messagesSentBy(sender, "Gold", "5")
+
+        verify(exactly = 1) { balanceService.save(Balance(playerId, gold.id, version = 1, balance = 7)) }
+    }
+
+    @Test
+    fun `coins for a player who left and rejoined are given to them as they are now`() {
+        config()
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        val sender = player()
+        every { sender.isOnline } returnsMany listOf(true, false)
+        val rejoinedInventory = mockk<PlayerInventory>(relaxed = true) { every { addItem(*anyVararg()) } returns hashMapOf() }
+        val rejoined = mockk<Player>(relaxed = true) {
+            every { isOnline } returns true
+            every { inventory } returns rejoinedInventory
+        }
+        every { plugin.server.getPlayer(playerUuid) } returns rejoined
+
+        messagesSentBy(sender, "Gold", "3")
+
+        verify(exactly = 1) { rejoinedInventory.addItem(*anyVararg()) }
+        verify(exactly = 0) { inventory.addItem(*anyVararg()) }
+        verify { rejoined.sendMessage("${GREEN}Minted 3 x Gold.") }
+    }
+
+    @Test
+    fun `the item cost of a failed mint for a player who left is dropped where they were and logged`() {
+        config(itemCostEnabled = true)
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        val sender = player()
+        every { sender.isOnline } returnsMany listOf(true, false)
+        every { plugin.server.getPlayer(playerUuid) } returns null
+        val world = mockk<World>(relaxed = true)
+        val location = mockk<Location>(relaxed = true) { every { this@mockk.world } returns world }
+        every { sender.location } returns location
+        every { inventory.containsAtLeast(any(), 4) } returns true
+        every { inventory.removeItem(*anyVararg()) } returns hashMapOf()
+        every { currencyService.save(any()) } returns saveFailure
+        val balanceService = plugin.services.balanceService
+
+        messagesSentBy(sender, "Gold", "4")
+
+        verify(exactly = 0) { inventory.addItem(*anyVararg()) }
+        val dropped = mutableListOf<ItemStack>()
+        verify { world.dropItem(location, capture(dropped)) }
+        assertEquals(listOf(Material.GOLD_INGOT to 4), dropped.map { it.type to it.amount })
+        verify { plugin.logger.severe(match<String> { "left before the item cost" in it }) }
+        verify(exactly = 0) { balanceService.save(any()) }
     }
 
     /** #225: a zero or negative amount credited power back and lowered the minted total. */

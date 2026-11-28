@@ -69,4 +69,20 @@ class WritesInFlightTest {
 
         assertFalse(saves.awaitIdle(50))
     }
+
+    /** A mint's coins for a player who left wait for the coinpurse save from their disconnect, so its total cannot overwrite them. */
+    @Test
+    fun `waiting for a player's other coinpurse saves ends when only the caller's own is left`() {
+        val saves = CoinpurseSaves()
+        val alice = UUID.randomUUID()
+        saves.begin(alice) // the save from the disconnect
+        saves.begin(alice) // the caller's own
+        assertFalse(saves.awaitOthers(alice, 50))
+        val executor = Executors.newSingleThreadScheduledExecutor()
+        executor.schedule({ saves.end(alice) }, 100, TimeUnit.MILLISECONDS)
+
+        assertTrue(saves.awaitOthers(alice, 10_000))
+        assertTrue(saves.isSaving(alice))
+        executor.shutdown()
+    }
 }

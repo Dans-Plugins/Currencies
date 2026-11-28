@@ -4,7 +4,7 @@ import com.dansplugins.currencies.balance.BalanceService
 import com.dansplugins.currencies.balance.JooqBalanceRepository
 import com.dansplugins.currencies.coinpurse.CoinpurseInventoryHolder
 import com.dansplugins.currencies.coinpurse.CoinpurseSaves
-import com.dansplugins.currencies.coinpurse.hasCoinpurseOpen
+import com.dansplugins.currencies.coinpurse.topInventoryOf
 import com.dansplugins.currencies.command.coinpurse.CoinpurseCommand
 import com.dansplugins.currencies.command.currency.CurrencyCommand
 import com.dansplugins.currencies.compat.MedievalFactionsCompatibility
@@ -56,6 +56,9 @@ class Currencies : JavaPlugin() {
 
     /** Players whose closed coinpurse is still being saved; see [CoinpurseSaves]. */
     val coinpurseSaves = CoinpurseSaves()
+
+    /** Saves open coinpurses while disabling, when Bukkit no longer passes it events; see [closeOpenCoinpurses]. */
+    private var inventoryCloseListener: InventoryCloseListener? = null
 
     /** `/currency mint` saves still running; waited for while disabling, see [awaitPendingWrites]. */
     val mintsInFlight = WritesInFlight()
@@ -276,7 +279,7 @@ class Currencies : JavaPlugin() {
             FactionCreateListener(this),
             FactionDisbandListener(this),
             InventoryClickListener(this),
-            InventoryCloseListener(this),
+            InventoryCloseListener(this).also { inventoryCloseListener = it },
             InventoryDragListener(this),
             InventoryMoveItemListener(this),
             PrepareAnvilListener(this),
@@ -310,18 +313,24 @@ class Currencies : JavaPlugin() {
     }
 
     /**
-     * Closes every coinpurse still open, so its contents are saved (synchronously, since no task
-     * can be scheduled while disabling) before the connection pool goes. Otherwise coins taken out
-     * of an open coinpurse would be kept while the stored balance still counted them.
+     * Saves every coinpurse still open, synchronously, before the connection pool goes, and then
+     * closes it. Bukkit skips the event handlers of a plugin that is disabling (isEnabled is false
+     * before onDisable runs), so closing the inventory alone never reached [InventoryCloseListener]:
+     * coins put into a coinpurse left open at shutdown were lost and coins taken out were kept
+     * while the stored balance still counted them. The contents are read here instead.
      */
     private fun closeOpenCoinpurses() {
         if (dataSource == null) return
-        try {
-            server.onlinePlayers
-                .filter { hasCoinpurseOpen(it) }
-                .forEach { it.closeInventory() }
-        } catch (e: Exception) {
-            logger.log(SEVERE, "Failed to close open coinpurses: ${e.message}", e)
+        val listener = inventoryCloseListener ?: return
+        server.onlinePlayers.forEach { player ->
+            try {
+                val coinpurse = topInventoryOf(player)?.takeIf { it.holder is CoinpurseInventoryHolder } ?: return@forEach
+                val items = coinpurse.contents.filterNotNull().map { it.clone() }
+                listener.saveNow(player, items)
+                player.closeInventory()
+            } catch (e: Exception) {
+                logger.log(SEVERE, "Failed to save the open coinpurse of ${player.name} (${player.uniqueId}): ${e.message}", e)
+            }
         }
     }
 

@@ -290,4 +290,22 @@ class CurrencyServiceUpdateTest {
             assertEquals(1, service.currencies.count { it.name.equals("copper", ignoreCase = true) })
         }
     }
+
+    /** Live-tested on main: two renames to names differing only in case, in the same tick, both succeeded. */
+    @Test
+    fun `two renames at once to names differing only in case cannot both succeed`() {
+        repeat(20) {
+            val service = CurrencyService(plugin, LockingRepository(gold, silver))
+            val start = CountDownLatch(1)
+            val executor = Executors.newFixedThreadPool(2)
+            val first = executor.submit<Boolean> { start.await(); service.rename(gold.id, "Doubloon") is Success }
+            val second = executor.submit<Boolean> { start.await(); service.rename(silver.id, "DOUBLOON") is Success }
+            start.countDown()
+            val successes = listOf(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS)).count { it }
+            executor.shutdown()
+
+            assertEquals(1, successes)
+            assertEquals(1, service.currencies.count { it.name.equals("doubloon", ignoreCase = true) })
+        }
+    }
 }

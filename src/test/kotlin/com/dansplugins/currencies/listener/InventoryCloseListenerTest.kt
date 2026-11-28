@@ -32,6 +32,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.util.UUID
 import java.util.logging.Level.SEVERE
+import java.util.logging.Level.WARNING
 
 class InventoryCloseListenerTest {
 
@@ -264,6 +265,66 @@ class InventoryCloseListenerTest {
         close(coinpurse(), listOf(coin(goldItem, 1)))
         assertEquals(listOf("${RED}Failed to save your coinpurse. The error has been logged for the server staff."), messages)
         verify { plugin.logger.log(SEVERE, any<String>(), error) }
+        assertFalse(coinpurseSaves.isSaving(playerUuid))
+    }
+
+    /**
+     * Live-tested: coins put into a coinpurse were committed to the database on close while the
+     * inventory reached disk only at the next player-data save, so a crash in between gave them
+     * back. The player's data is now written right after the balances are committed.
+     */
+    @Test
+    fun `the player's data is saved on the main thread after the balances are committed`() {
+        every { player.isOnline } returns true
+        val order = mutableListOf<String>()
+        every { balanceService.save(any()) } answers { order += "balance"; Success(firstArg()) }
+        every { player.saveData() } answers { order += "playerdata" }
+
+        close(coinpurse(), listOf(coin(goldItem, 7)))
+
+        assertEquals(listOf("balance", "balance", "playerdata"), order)
+    }
+
+    @Test
+    fun `the player's data is not saved for a player who has left, whose data was saved on quit`() {
+        every { player.isOnline } returns false
+
+        close(coinpurse(), listOf(coin(goldItem, 7)))
+
+        verify(exactly = 0) { player.saveData() }
+    }
+
+    @Test
+    fun `a failure to save the player's data is logged and does not undo the balance`() {
+        every { player.isOnline } returns true
+        every { player.saveData() } throws IllegalStateException("disk full")
+
+        close(coinpurse(), listOf(coin(goldItem, 7)))
+
+        assertEquals(Balance(playerId, gold.id, balance = 7), savedBalances.first())
+        verify { plugin.logger.log(WARNING, any<String>(), any<IllegalStateException>()) }
+    }
+
+    /**
+     * Live-tested: at shutdown Bukkit no longer passes this listener the close event, so
+     * Currencies.onDisable reads each open coinpurse and saves it through saveNow, in place.
+     */
+    @Test
+    fun `saveNow saves the given coinpurse contents in place and clears the pending save`() {
+        val dirt = mockk<ItemStack>(relaxed = true) {
+            every { amount } returns 1
+            every { clone() } returns this
+        }
+
+        listener.saveNow(player, listOf(coin(goldItem, 3), coin(silverItem, 1), dirt))
+
+        verify(exactly = 0) { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
+        verify(exactly = 0) { plugin.server.scheduler.runTask(plugin, any<Runnable>()) }
+        verify(exactly = 1) { world.dropItem(location, dirt) }
+        assertEquals(
+            setOf(Balance(playerId, gold.id, balance = 3), Balance(playerId, silver.id, balance = 1)),
+            savedBalances.toSet()
+        )
         assertFalse(coinpurseSaves.isSaving(playerUuid))
     }
 
