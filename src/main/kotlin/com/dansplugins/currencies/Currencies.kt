@@ -7,6 +7,8 @@ import com.dansplugins.currencies.coinpurse.CoinpurseSaves
 import com.dansplugins.currencies.coinpurse.hasCoinpurseOpen
 import com.dansplugins.currencies.command.coinpurse.CoinpurseCommand
 import com.dansplugins.currencies.command.currency.CurrencyCommand
+import com.dansplugins.currencies.compat.MedievalFactionsCompatibility
+import com.dansplugins.currencies.config.CurrenciesConfig
 import com.dansplugins.currencies.currency.CurrencyService
 import com.dansplugins.currencies.currency.JooqCurrencyRepository
 import com.dansplugins.currencies.listener.*
@@ -32,8 +34,6 @@ import preponderous.ponder.minecraft.bukkit.plugin.registerListeners
 import java.io.File
 import java.util.logging.Level.SEVERE
 
-private const val MEDIEVAL_FACTIONS_PLUGIN_NAME = "MedievalFactions"
-
 class Currencies : JavaPlugin() {
 
     lateinit var medievalFactions: MedievalFactions
@@ -42,6 +42,16 @@ class Currencies : JavaPlugin() {
 
     lateinit var factionPermissions: CurrenciesFactionPermissions
     lateinit var services: Services
+
+    /**
+     * The currency service while this plugin is enabled and set up, otherwise null. The faction
+     * permission types Currencies registers stay in Medieval Factions after Currencies is disabled
+     * or reloaded on its own (Medieval Factions cannot unregister them), and Medieval Factions may
+     * ask them about permissions before [services] is set or after an enable failed part-way, so
+     * they go through this rather than [services].
+     */
+    val currencyServiceIfReady: CurrencyService?
+        get() = if (isEnabled && ::services.isInitialized) services.currencyService else null
 
     /** Players whose closed coinpurse is still being saved; see [CoinpurseSaves]. */
     val coinpurseSaves = CoinpurseSaves()
@@ -78,6 +88,8 @@ class Currencies : JavaPlugin() {
             return
         }
 
+        CurrenciesConfig.problems(config).forEach { logger.warning("config.yml: $it") }
+
         Class.forName("org.h2.Driver")
         val hikariConfig = HikariConfig()
         hikariConfig.jdbcUrl = hardenJdbcUrl(config.getString("database.url") ?: "")
@@ -98,6 +110,12 @@ class Currencies : JavaPlugin() {
             // enable is a connection nobody closes, which keeps that database from closing
             // cleanly at shutdown — so the pool goes with the failure, before the plugin does.
             logger.log(SEVERE, "Currencies could not be enabled: ${e.message}", e)
+            closeDataSource()
+            isEnabled = false
+        } catch (e: LinkageError) {
+            // NoSuchMethodError, NoClassDefFoundError and the like: a Medieval Factions API this
+            // build of Currencies was linked against is not in the running Medieval Factions.
+            logger.log(SEVERE, linkageFailureMessage(e), e)
             closeDataSource()
             isEnabled = false
         }
@@ -149,8 +167,6 @@ class Currencies : JavaPlugin() {
             jooqSettings
         )
 
-        factionPermissions = CurrenciesFactionPermissions(this)
-
         val currencyRepository = JooqCurrencyRepository(dsl)
         val balanceRepository = JooqBalanceRepository(dsl)
 
@@ -161,6 +177,9 @@ class Currencies : JavaPlugin() {
             currencyService,
             balanceService
         )
+
+        // Registered once the services they read are set; see currencyServiceIfReady.
+        factionPermissions = CurrenciesFactionPermissions(this)
 
         val factionService = medievalFactions.services.factionService
         logger.info("Adding Currencies faction permissions to existing factions...")
@@ -208,6 +227,7 @@ class Currencies : JavaPlugin() {
         CurrencyPermissionRepair(this).run()
 
         registerListeners(
+            MedievalFactionsDisableListener(this),
             BlockPlaceListener(this),
             FactionCreateListener(this),
             FactionDisbandListener(this),
@@ -263,6 +283,8 @@ class Currencies : JavaPlugin() {
     }
 
     companion object {
+        const val MEDIEVAL_FACTIONS_PLUGIN_NAME = "MedievalFactions"
+
         private const val H2_PREFIX = "jdbc:h2:"
         private const val CLOSE_ON_EXIT_SETTING = "DB_CLOSE_ON_EXIT"
         private val AUTO_SERVER_ON = Regex(";\\s*AUTO_SERVER\\s*=\\s*TRUE\\s*(;|$)", RegexOption.IGNORE_CASE)
@@ -284,54 +306,62 @@ class Currencies : JavaPlugin() {
         }
     }
 
+    /** What a [LinkageError] from the Medieval Factions API is logged as. */
+    internal fun linkageFailureMessage(e: LinkageError): String {
+        val mfVersion = server.pluginManager.getPlugin(MEDIEVAL_FACTIONS_PLUGIN_NAME)?.description?.version ?: "unknown"
+        return "Currencies ${description.version} could not be enabled: it is not compatible with the installed " +
+            "Medieval Factions $mfVersion (${e.javaClass.simpleName}: ${e.message}). Look for a Currencies update, " +
+            "or report this at https://github.com/Dans-Plugins/Currencies/issues with both versions."
+    }
+
+    /**
+     * Finds Medieval Factions and checks that Currencies can run on it, logging why not when it
+     * cannot. `depend: [MedievalFactions]` in `plugin.yml` keeps Bukkit from loading Currencies at
+     * all without it, but Medieval Factions can still have failed its own startup (and disabled
+     * itself), be a version Currencies cannot use, or be a different plugin of the same name.
+     */
     private fun initializeMedievalFactions(): Boolean {
-        logger.info("Starting initialization of the Medieval Factions integration...")
-
-        val pluginManager = server.pluginManager
-
-        val medievalFactionsFound = pluginManager.plugins.any { it.name == MEDIEVAL_FACTIONS_PLUGIN_NAME }
-        if (!medievalFactionsFound) {
-            logger.severe("Medieval Factions was not found in the list of plugins provided by the plugin manager.")
-            logger.info("Available plugins: ${pluginManager.plugins.joinToString { it.name }}")
-            return false
-        }
-
-        val medievalFactionsPlugin = pluginManager.getPlugin(MEDIEVAL_FACTIONS_PLUGIN_NAME)
+        val medievalFactionsPlugin = server.pluginManager.getPlugin(MEDIEVAL_FACTIONS_PLUGIN_NAME)
         if (medievalFactionsPlugin == null) {
-            logger.severe("Medieval Factions could not be retrieved from the plugin manager.")
+            logger.severe(
+                "Currencies needs Medieval Factions, which is not installed. Install it from " +
+                    "https://github.com/Dans-Plugins/Medieval-Factions/releases and restart the server. Currencies is disabled."
+            )
             return false
         }
-
-        logger.info("""
-            Medieval Factions Details:
-            - Version: ${medievalFactionsPlugin.description.version}
-            - Actual Class: ${medievalFactionsPlugin.javaClass.name}
-            - Expected Class: ${MedievalFactions::class.java.name}
-            - Plugin ClassLoader: ${medievalFactionsPlugin.javaClass.classLoader}
-            - Expected ClassLoader: ${MedievalFactions::class.java.classLoader}
-        """.trimIndent())
-
-        val medievalFactions = try {
-            // First try to verify if it's the correct instance
-            if (!MedievalFactions::class.java.isInstance(medievalFactionsPlugin)) {
-                logger.severe("Medieval Factions plugin is not an instance of the expected MedievalFactions class")
+        val mfVersion = medievalFactionsPlugin.description.version
+        if (!medievalFactionsPlugin.isEnabled) {
+            logger.severe(
+                "Medieval Factions $mfVersion is installed but not enabled, most likely because it failed to start " +
+                    "(its errors are earlier in the log). Currencies is disabled until Medieval Factions starts."
+            )
+            return false
+        }
+        when (val verdict = MedievalFactionsCompatibility.check(mfVersion)) {
+            is MedievalFactionsCompatibility.Verdict.Unsupported -> {
+                logger.severe("${verdict.reason} Currencies is disabled.")
                 return false
             }
-            medievalFactionsPlugin as? MedievalFactions
-        } catch (e: Exception) {
-            logger.severe("An exception occurred while attempting to cast Medieval Factions to the MedievalFactions class:")
-            logger.severe("Error message: ${e.message}")
-            e.printStackTrace()
-            return false
+            is MedievalFactionsCompatibility.Verdict.Untested -> logger.warning(verdict.reason)
+            MedievalFactionsCompatibility.Verdict.Supported -> Unit
         }
 
+        val medievalFactions = try {
+            medievalFactionsPlugin as? MedievalFactions
+        } catch (e: LinkageError) {
+            logger.log(SEVERE, linkageFailureMessage(e), e)
+            return false
+        }
         if (medievalFactions == null) {
-            logger.severe("Failed to cast the Medieval Factions plugin to the expected MedievalFactions class. Ensure the plugin version is compatible.")
+            logger.severe(
+                "The plugin named MedievalFactions (${medievalFactionsPlugin.javaClass.name}, version $mfVersion) " +
+                    "is not Medieval Factions 5 or later. Currencies is disabled."
+            )
             return false
         }
 
         this.medievalFactions = medievalFactions
-        logger.info("Medieval Factions successfully initialized.")
+        logger.info("Using Medieval Factions $mfVersion.")
         return true
     }
 

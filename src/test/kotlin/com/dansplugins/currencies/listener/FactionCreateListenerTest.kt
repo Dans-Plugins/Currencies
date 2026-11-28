@@ -10,9 +10,12 @@ import com.dansplugins.factionsystem.faction.role.MfFactionRoles
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.spyk
+import io.mockk.verify
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.util.logging.Level
 
 class FactionCreateListenerTest {
 
@@ -52,6 +55,26 @@ class FactionCreateListenerTest {
         val event = FactionCreateEvent(MfFactionId("faction"), faction, false)
         listener.onFactionCreate(event)
         return event.faction
+    }
+
+    /** A Medieval Factions API that changed shape must not surface as "Could not pass event FactionCreateEvent". */
+    @Test
+    fun `a linkage error leaves the faction as created and is logged`() {
+        every { medievalFactionsPermissions.setRolePermission(any()) } throws NoSuchMethodError("setRolePermission")
+        val member = role("Member", "CHANGE_NAME")
+        val faction = MfFaction(
+            plugin = plugin.medievalFactions,
+            name = "Faction",
+            roles = MfFactionRoles(defaultRoleId = member.id, roles = listOf(member))
+        )
+        val event = FactionCreateEvent(MfFactionId("faction"), faction, false)
+
+        listener.onFactionCreate(event)
+
+        assertSame(faction, event.faction)
+        verify {
+            plugin.logger.log(Level.SEVERE, match<String> { it.startsWith("Could not add the Currencies permissions to the new faction Faction") }, any<NoSuchMethodError>())
+        }
     }
 
     @Test
