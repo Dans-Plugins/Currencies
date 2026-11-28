@@ -33,11 +33,25 @@ private fun Currencies.guarded(sender: CommandSender, action: String, task: () -
     try {
         task()
     } catch (e: Exception) {
-        logger.log(SEVERE, "Failed while $action for ${sender.name}: ${e.message}", e)
-        try {
-            sender.sendMessage(commandFailureMessage(action))
-        } catch (ignored: Exception) {
-            // The sender may have left; the failure is already logged.
-        }
+        reportFailure(sender, action, "Failed while $action for ${sender.name}: ${e.message}", e)
+    } catch (e: LinkageError) {
+        // A Medieval Factions API this build was linked against is missing from the running
+        // version. It used to escape the task like any other error, with nothing said to the player.
+        val mfVersion = server.pluginManager.getPlugin(Currencies.MEDIEVAL_FACTIONS_PLUGIN_NAME)?.description?.version ?: "unknown"
+        reportFailure(
+            sender, action,
+            "Failed while $action for ${sender.name}: Currencies ${description.version} is not compatible with " +
+                "Medieval Factions $mfVersion here (${e.javaClass.simpleName}: ${e.message})",
+            e
+        )
+    }
+}
+
+private fun Currencies.reportFailure(sender: CommandSender, action: String, message: String, e: Throwable) {
+    logger.log(SEVERE, message, e)
+    try {
+        sender.sendMessage(commandFailureMessage(action))
+    } catch (ignored: Exception) {
+        // The sender may have left; the failure is already logged.
     }
 }

@@ -13,14 +13,14 @@ class ChangeCurrencyName(private val plugin: Currencies) : MfFactionPermissionTy
         if (name.matches(Regex("CHANGE_CURRENCY_NAME\\((.+)\\)"))) {
             Regex("CHANGE_CURRENCY_NAME\\((.+)\\)").find(name)
                 ?.groupValues?.get(1)
-                ?.let { plugin.services.currencyService.getCurrency(CurrencyId(it)) }
+                ?.let { plugin.currencyServiceIfReady?.getCurrency(CurrencyId(it)) }
                 ?.let { permissionFor(it) }
         } else {
             null
         }
 
     override fun permissionsFor(factionId: MfFactionId, roleIds: List<MfFactionRoleId>): List<MfFactionPermission> =
-        plugin.services.currencyService.getCurrencies(factionId)
+        (plugin.currencyServiceIfReady?.getCurrencies(factionId) ?: emptyList())
             .map { permissionFor(it) }
 
 
