@@ -1088,19 +1088,20 @@ async function phaseDisconnect () {
   const attempts = []
   for (const delay of [0, 20, 50, 80, 120, 200]) {
     await give('alice', 'gold_nugget', 4)
-    const raw0 = await rawOf('alice', 'gold_nugget'); const c0 = await coinsOf('alice', dbl); const m0 = (await info(dbl)).minted
+    const raw0 = await rawOf('alice', 'gold_nugget'); const c0 = await coinsOf('alice', dbl); const m0 = (await info(dbl)).minted; const p0 = (await balances('alice')).doubloon || 0
     fire('alice', '/currency mint Doubloon 4')
     await sleep(delay)
     bots.alice.quit()
     await rejoin('alice')
     await sleep(1000)
-    const raw1 = await rawOf('alice', 'gold_nugget'); const c1 = await coinsOf('alice', dbl); const m1 = (await info(dbl)).minted
-    attempts.push({ delay, rawSpent: raw0 - raw1, coinsGained: c1 - c0, mintedAdded: m1 - m0 })
+    const raw1 = await rawOf('alice', 'gold_nugget'); const c1 = await coinsOf('alice', dbl); const m1 = (await info(dbl)).minted; const p1 = (await balances('alice')).doubloon || 0
+    // Coins for a player who left before they could be handed over may be credited to the coinpurse instead.
+    attempts.push({ delay, rawSpent: raw0 - raw1, coinsGained: c1 - c0 + (p1 - p0), toPurse: p1 - p0, mintedAdded: m1 - m0 })
     await clearRaw('alice', 'gold_nugget')
   }
   await check('lifecycle.quit-after-mint', { actor: NAMES.alice, command: '/currency mint Doubloon 4, then disconnect after 0-200 ms' }, async () => {
     const bad = attempts.filter(a => a.coinsGained !== a.mintedAdded || (a.mintedAdded > 0 && a.rawSpent !== a.mintedAdded) || (a.mintedAdded === 0 && a.rawSpent !== 0))
-    return { pass: bad.length === 0, detail: attempts.map(a => `${a.delay}ms: raw -${a.rawSpent}, coins +${a.coinsGained}, minted +${a.mintedAdded}`).join('; '), data: attempts }
+    return { pass: bad.length === 0, detail: attempts.map(a => `${a.delay}ms: raw -${a.rawSpent}, coins +${a.coinsGained}${a.toPurse ? ` (${a.toPurse} to the coinpurse)` : ''}, minted +${a.mintedAdded}`).join('; '), data: attempts }
   })
   await invariant('quit-after-mint')
 }
