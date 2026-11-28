@@ -271,6 +271,8 @@ class Currencies : JavaPlugin() {
         registerListeners(
             MedievalFactionsDisableListener(this),
             BlockPlaceListener(this),
+            CoinNameRefreshListener(this),
+            CoinUseListener(this),
             FactionCreateListener(this),
             FactionDisbandListener(this),
             InventoryClickListener(this),

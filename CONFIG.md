@@ -129,7 +129,7 @@ currencies:
 
 **Type:** boolean
 **Default:** `true`
-**Description:** When `true`, currency items cannot be used in crafting recipes.
+**Description:** When `true`, currency items cannot be used in crafting recipes, and cannot be put into a crafter (Minecraft 1.21) by a player or a hopper.
 
 **Example:**
 ```yaml
@@ -177,6 +177,34 @@ currencies:
 ```yaml
 currencies:
   disallowAnvilUsage: false
+```
+
+---
+
+## currencies.disallowWorkstations
+
+**Type:** boolean
+**Default:** `true`
+**Description:** When `true`, currency items cannot be put into a block that would use them up, turn them into another item or copy them: a smithing table, stonecutter, loom, cartography table (which copies maps), grindstone, enchanting table, brewing stand, beacon or a villager's trade window, whether by clicking, shift-clicking, dragging or swapping. Hoppers, hopper minecarts and droppers cannot feed coins into these, or into a composter. The crafter (Minecraft 1.21) is covered by `disallowCrafting`.
+
+**Example:**
+```yaml
+currencies:
+  disallowWorkstations: false
+```
+
+---
+
+## currencies.disallowItemUse
+
+**Type:** boolean
+**Default:** `true`
+**Description:** When `true`, currency items cannot be used up as items: eaten or drunk, thrown, fired or placed by a dispenser, fed to or used on a mob, or clicked onto a block that takes them (a composter, campfire, flower pot, cauldron, respawn anchor, end portal frame, cake, beehive, vault, decorated pot, spawner or sign). Trading with a villager, dressing an armour stand, handing an item to an allay, and opening doors and chests while holding coins all still work. Placing a coin as a block is covered by `disallowPlacement`; a dropper still drops coins as items.
+
+**Example:**
+```yaml
+currencies:
+  disallowItemUse: false
 ```
 
 ---

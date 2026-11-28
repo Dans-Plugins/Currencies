@@ -1,6 +1,7 @@
 package com.dansplugins.currencies.currency
 
 import com.dansplugins.currencies.Currencies
+import com.dansplugins.currencies.item.renamedCoinItem
 import com.dansplugins.factionsystem.faction.MfFactionId
 import com.dansplugins.factionsystem.failure.OptimisticLockingFailureException
 import com.dansplugins.factionsystem.failure.ServiceFailure
@@ -102,7 +103,7 @@ class CurrencyService(
             val message = "There is already a currency named $newName"
             return@synchronized Failure(ServiceFailure(ServiceFailureType.CONFLICT, message, IllegalStateException(message)))
         }
-        update(id) { it.copy(name = newName) }
+        update(id) { latest -> latest.copy(name = newName, item = renamedCoinItem(latest, newName) ?: latest.item) }
     }
 
     /**
