@@ -27,6 +27,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `/currency list` now accepts a quoted multi-word faction name
 - The rename and description prompts now keep the currency's id rather than the typed name, and the follow-up `/currency info` is skipped for a player who has left
 
+### Fixed (coin integrity)
+- Coins are now recognised by the currency ID stored on them when the currency was created, together with the item type, rather than by matching every detail of the item. A coin still counts after the currency is renamed, after a player renames it or it takes damage, and after a Minecraft upgrade changes how its item data is stored; before, any such change made the coinpurse drop it as a non-coin on closing and let it past every guard below. An item given the coin's name (and lore) but without the stored ID is still not a coin. Currencies whose item carries no ID are matched as before
+- Renaming a currency now renames its coins when their display name was the currency's old name, keeping its colour: the stored coin item, so newly minted coins and coins taken from the coinpurse carry the new name, coins held by players online at once, and other coins when their holder next joins or opens a container. A coin item with a name of its own is left alone (#182)
+- Only coins can be put into the coinpurse. Any other item clicked, shift-clicked, dragged or swapped in from the hotbar or off hand used to be accepted and then dropped at the player's feet, wherever the player was, when the coinpurse closed
+- A creative player's middle click can no longer copy a stack of coins. The copy could be put in the coinpurse and counted as balance
+- Coins can no longer be put into, or fed by a hopper into, a smithing table, stonecutter, loom, cartography table, grindstone, enchanting table, brewing stand, beacon, villager trade or composter (new `currencies.disallowWorkstations`, on by default). A cartography table copies a map coin; the others turn coins into other items or use them up, while the currency's minted total still counted them. The crafter (1.21), which crafts without the crafting event, is now covered by `disallowCrafting`
+- Coins can no longer be eaten or drunk, thrown, fired or placed by a dispenser, fed to or used on a mob, or clicked onto a block that takes the item, such as a composter, campfire, flower pot, cauldron or respawn anchor (new `currencies.disallowItemUse`, on by default). Trading, armour stands, allays, doors and chests are unaffected, and droppers still drop coins whole
+- A faction's currencies are no longer retired when another plugin cancels the faction's disband. Medieval Factions fires the disband event before the faction is deleted; the currencies are now retired only at the last listener priority, once the disband has not been cancelled. Disbanding still deletes no currency or balance
+
 ## [3.11.0] – 2026-11-20
 
 ### Fixed
