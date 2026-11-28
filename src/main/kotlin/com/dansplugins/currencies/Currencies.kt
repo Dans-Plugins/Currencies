@@ -4,6 +4,7 @@ import com.dansplugins.currencies.balance.BalanceService
 import com.dansplugins.currencies.balance.JooqBalanceRepository
 import com.dansplugins.currencies.coinpurse.CoinpurseInventoryHolder
 import com.dansplugins.currencies.coinpurse.CoinpurseSaves
+import com.dansplugins.currencies.coinpurse.hasCoinpurseOpen
 import com.dansplugins.currencies.command.coinpurse.CoinpurseCommand
 import com.dansplugins.currencies.command.currency.CurrencyCommand
 import com.dansplugins.currencies.currency.CurrencyService
@@ -237,7 +238,7 @@ class Currencies : JavaPlugin() {
         if (dataSource == null) return
         try {
             server.onlinePlayers
-                .filter { it.openInventory.topInventory.holder is CoinpurseInventoryHolder }
+                .filter { hasCoinpurseOpen(it) }
                 .forEach { it.closeInventory() }
         } catch (e: Exception) {
             logger.log(SEVERE, "Failed to close open coinpurses: ${e.message}", e)

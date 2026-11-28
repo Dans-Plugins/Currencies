@@ -2,6 +2,7 @@ package com.dansplugins.currencies.command.coinpurse
 
 import com.dansplugins.currencies.Currencies
 import com.dansplugins.currencies.coinpurse.CoinpurseInventoryHolder
+import com.dansplugins.currencies.coinpurse.hasCoinpurseOpen
 import com.dansplugins.currencies.command.runCommandTaskAsync
 import com.dansplugins.currencies.command.runCommandTaskSync
 import com.dansplugins.factionsystem.player.MfPlayerId
@@ -65,7 +66,7 @@ class CoinpurseCommand(private val plugin: Currencies) : CommandExecutor, TabCom
      * taken out of it, and they would be handed out twice.
      */
     private fun canOpenCoinpurse(player: Player): Boolean {
-        if (player.openInventory.topInventory.holder is CoinpurseInventoryHolder) {
+        if (hasCoinpurseOpen(player)) {
             player.sendMessage("${RED}Your coinpurse is already open.")
             return false
         }
