@@ -21,10 +21,26 @@ class CoinpurseSaves {
 
     fun end(playerId: UUID) {
         pending.computeIfPresent(playerId) { _, count -> if (count <= 1) null else count - 1 }
-        if (pending.isEmpty()) synchronized(idle) { idle.notifyAll() }
+        synchronized(idle) { idle.notifyAll() }
     }
 
     fun isSaving(playerId: UUID): Boolean = pending.containsKey(playerId)
+
+    /**
+     * Waits up to [timeoutMillis] until the caller's own pending save, begun with [begin], is the
+     * only one left for [playerId], and returns whether it is.
+     */
+    fun awaitOthers(playerId: UUID, timeoutMillis: Long): Boolean {
+        val deadline = System.nanoTime() + timeoutMillis * 1_000_000
+        synchronized(idle) {
+            while ((pending[playerId] ?: 0) > 1) {
+                val remainingMillis = (deadline - System.nanoTime()) / 1_000_000
+                if (remainingMillis <= 0) return false
+                idle.wait(remainingMillis)
+            }
+        }
+        return true
+    }
 
     /**
      * Waits up to [timeoutMillis] for every pending save to finish, and returns whether they all
