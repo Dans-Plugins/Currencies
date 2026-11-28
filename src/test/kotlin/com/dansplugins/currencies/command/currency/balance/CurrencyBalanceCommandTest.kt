@@ -113,4 +113,21 @@ class CurrencyBalanceCommandTest {
             balanceReportFor(sender, emptyList(), emptyList())
         )
     }
+
+    @Test
+    fun `an unexpected error is reported in red and logged instead of escaping the task`() {
+        val sender = player(permitted = true)
+        val error = IllegalStateException("database unavailable")
+        every { plugin.services.currencyService.currencies } returns listOf(gold)
+        every { plugin.services.balanceService.getBalances(any()) } throws error
+        val task = slot<Runnable>()
+        every { plugin.server.scheduler.runTaskAsynchronously(plugin, capture(task)) } returns mockk(relaxed = true)
+        val messages = messagesSentBy(sender)
+        task.captured.run()
+        assertEquals(
+            listOf("${RED}Something went wrong while showing your balance. The error has been logged for the server staff."),
+            messages
+        )
+        io.mockk.verify { plugin.logger.log(java.util.logging.Level.SEVERE, any<String>(), error) }
+    }
 }

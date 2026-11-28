@@ -80,6 +80,8 @@ class CurrencyInfoCommandTest {
         // The CurrencyId value class is erased to its String value by the time mockk sees the argument.
         every { currencyService.getCurrency(any<CurrencyId>()) } answers { currencies.singleOrNull { it.id.value == firstArg<String>() } }
         every { currencyService.getCurrency(any<String>()) } answers { currencies.singleOrNull { it.name.equals(firstArg<String>(), ignoreCase = true) } }
+        // Names are matched against the whole list, so that a name shared by several currencies is reported as ambiguous.
+        every { currencyService.currencies } returns currencies.toList()
     }
 
     @Test
@@ -216,5 +218,34 @@ class CurrencyInfoCommandTest {
             emptyList<String>(),
             infoCommand.onTabComplete(mockk(relaxed = true), bukkitCommand, "info", arrayOf("Gold", "co"))
         )
+    }
+
+    @Test
+    fun `a name shared by several currencies is reported as ambiguous rather than missing`() {
+        val otherGold = gold.copy(id = CurrencyId("other-gold"), name = "GOLD")
+        currencyLookupReturns(gold, otherGold)
+        assertEquals(
+            listOf(
+                "${RED}That could mean more than one currency: GOLD (id other-gold), Gold (id gold). " +
+                    "Wrap the currency's name in double quotes, or give its id instead."
+            ),
+            messagesSentBy(player(), "Gold")
+        )
+    }
+
+    @Test
+    fun `an unexpected error is reported in red and logged instead of escaping the task`() {
+        currencyLookupReturns(gold)
+        val error = IllegalStateException("faction service unavailable")
+        every { plugin.medievalFactions.services.factionService.getFaction(any<MfFactionId>()) } throws error
+        assertEquals(
+            listOf(
+                "${AQUA}=== Gold ===",
+                "${GRAY}Description: The realm's coin",
+                "${RED}Something went wrong while showing the currency's information. The error has been logged for the server staff."
+            ),
+            messagesSentBy(player(), "Gold")
+        )
+        io.mockk.verify { plugin.logger.log(java.util.logging.Level.SEVERE, any<String>(), error) }
     }
 }

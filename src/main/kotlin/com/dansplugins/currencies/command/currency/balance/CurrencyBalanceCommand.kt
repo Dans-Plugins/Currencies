@@ -1,6 +1,7 @@
 package com.dansplugins.currencies.command.currency.balance
 
 import com.dansplugins.currencies.Currencies
+import com.dansplugins.currencies.command.runCommandTaskAsync
 import com.dansplugins.currencies.currency.CurrencyStatus.RETIRED
 import com.dansplugins.factionsystem.player.MfPlayerId
 import org.bukkit.ChatColor
@@ -21,7 +22,7 @@ class CurrencyBalanceCommand(private val plugin: Currencies) : CommandExecutor, 
             sender.sendMessage("${RED}You must be a player to use this command.")
             return true
         }
-        plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
+        plugin.runCommandTaskAsync(sender, "showing your balance") {
             val playerId = MfPlayerId.fromBukkitPlayer(sender)
             val currencyService = plugin.services.currencyService
             val balanceService = plugin.services.balanceService
@@ -32,7 +33,7 @@ class CurrencyBalanceCommand(private val plugin: Currencies) : CommandExecutor, 
                 val balance = balances[currency.id]?.balance ?: 0
                 sender.sendMessage("${ChatColor.GRAY}${currency.name}: $balance${if (currency.status == RETIRED) " ${RED}[retired]" else ""}")
             }
-        })
+        }
         return true
     }
 

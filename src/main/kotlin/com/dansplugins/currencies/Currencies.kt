@@ -2,6 +2,8 @@ package com.dansplugins.currencies
 
 import com.dansplugins.currencies.balance.BalanceService
 import com.dansplugins.currencies.balance.JooqBalanceRepository
+import com.dansplugins.currencies.coinpurse.CoinpurseInventoryHolder
+import com.dansplugins.currencies.coinpurse.CoinpurseSaves
 import com.dansplugins.currencies.command.coinpurse.CoinpurseCommand
 import com.dansplugins.currencies.command.currency.CurrencyCommand
 import com.dansplugins.currencies.currency.CurrencyService
@@ -39,6 +41,9 @@ class Currencies : JavaPlugin() {
 
     lateinit var factionPermissions: CurrenciesFactionPermissions
     lateinit var services: Services
+
+    /** Players whose closed coinpurse is still being saved; see [CoinpurseSaves]. */
+    val coinpurseSaves = CoinpurseSaves()
 
     // A no-op until the config has been read, so a command arriving before
     // onEnable() finishes has something safe to report to.
@@ -219,7 +224,24 @@ class Currencies : JavaPlugin() {
 
     override fun onDisable() {
         trace.close()
+        closeOpenCoinpurses()
         closeDataSource()
+    }
+
+    /**
+     * Closes every coinpurse still open, so its contents are saved (synchronously, since no task
+     * can be scheduled while disabling) before the connection pool goes. Otherwise coins taken out
+     * of an open coinpurse would be kept while the stored balance still counted them.
+     */
+    private fun closeOpenCoinpurses() {
+        if (dataSource == null) return
+        try {
+            server.onlinePlayers
+                .filter { it.openInventory.topInventory.holder is CoinpurseInventoryHolder }
+                .forEach { it.closeInventory() }
+        } catch (e: Exception) {
+            logger.log(SEVERE, "Failed to close open coinpurses: ${e.message}", e)
+        }
     }
 
     /**

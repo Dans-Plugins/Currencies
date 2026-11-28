@@ -65,7 +65,7 @@ A currency name containing spaces may be given either as-is or wrapped in double
 **Usage:** `/currency set name <currency> [new-name]`
 **Example:** `/currency set name GoldCoin SilverCoin`
 
-Only the first argument names the currency, so a currency name containing spaces must be wrapped in double quotes: `/currency set name "Gold Coin" Silver Coin` renames `Gold Coin` to `Silver Coin`, while `/currency set name Gold Coin Silver Coin` looks up a currency named `Gold` instead (and, if one exists, renames it to `Coin Silver Coin`). Everything after the currency name is taken as the new name, quoted or not.
+A currency name containing spaces may be given either as-is or wrapped in double quotes: `/currency set name Gold Coin Silver Coin` and `/currency set name "Gold Coin" Silver Coin` both rename `Gold Coin` to `Silver Coin`. Unquoted, the leading words that name a currency are taken as the currency, and everything after them as the new name. If the leading words could name more than one currency (both `Gold` and `Gold Coin` exist, say), nothing is renamed and the candidates are listed with their ids; wrap the currency's name in double quotes, or give its id, to pick one. A name shared by several currencies is reported the same way.
 
 ---
 
@@ -76,7 +76,7 @@ Only the first argument names the currency, so a currency name containing spaces
 **Usage:** `/currency rename <currency> [new-name]`
 **Example:** `/currency rename GoldCoin SilverCoin`
 
-As with `/currency set name`, a currency name containing spaces must be wrapped in double quotes: `/currency rename "Gold Coin" Silver Coin`.
+As with `/currency set name`, a currency name containing spaces may be given as-is or in double quotes (`/currency rename "Gold Coin" Silver Coin`), and a name that could mean more than one currency is refused until it is quoted or given as an id.
 
 ---
 
@@ -88,7 +88,7 @@ As with `/currency set name`, a currency name containing spaces must be wrapped 
 **Usage:** `/currency set description <currency> [description]`
 **Example:** `/currency set description GoldCoin "The official coin of the Northern Kingdom"`
 
-Only the first argument names the currency, so a currency name containing spaces must be wrapped in double quotes: `/currency set description "Gold Coin" The official coin of the Northern Kingdom`. Without the quotes, the first word alone is looked up as the currency.
+A currency name containing spaces may be given either as-is or wrapped in double quotes: `/currency set description Gold Coin The official coin of the Northern Kingdom` and `/currency set description "Gold Coin" The official coin of the Northern Kingdom` both resolve. As with `/currency set name`, leading words that could name more than one currency are refused until the name is quoted or given as an id.
 
 ---
 
@@ -107,7 +107,7 @@ A currency name containing spaces may be given either as-is or wrapped in double
 
 ### /coinpurse
 
-**Description:** Open your coinpurse inventory to store coins and take them out. When it is closed, the coins left in it are saved as your balance, and items that are not coins of a currency are dropped at your feet. If your balance does not fit when it opens, the coins that do not fit are dropped at your feet.
+**Description:** Open your coinpurse inventory to store coins and take them out. When it is closed, the coins left in it are saved as your balance, and items that are not coins of a currency are dropped at your feet. If your balance does not fit when it opens, the coins that do not fit are dropped at your feet. The coinpurse does not open while it is already open, or for a moment after it is closed while its contents are still being saved.
 **Aliases:** `/purse`, `/wallet`
 **Permission:** `currencies.coinpurse`
 **Usage:** `/coinpurse`

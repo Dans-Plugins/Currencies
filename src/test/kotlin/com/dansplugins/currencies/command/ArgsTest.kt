@@ -48,4 +48,17 @@ class ArgsTest {
     fun `a lone empty string is passed through`() {
         assertEquals(listOf(""), arrayOf("").unquoteSafely())
     }
+
+    /** Bukkit turns a doubled or trailing space into an empty argument. */
+    @Test
+    fun `empty arguments from doubled or trailing spaces are dropped`() {
+        assertEquals(listOf("Gold"), arrayOf("Gold", "").unquoteSafely())
+        assertEquals(listOf("Gold", "Coin"), arrayOf("Gold", "", "Coin").unquoteSafely())
+        assertEquals(listOf("Gold Coin", "x"), arrayOf("\"Gold", "Coin\"", "", "x").unquoteSafely())
+    }
+
+    @Test
+    fun `only empty arguments still unquote to something`() {
+        assertEquals(listOf("", ""), arrayOf("", "").unquoteSafely())
+    }
 }

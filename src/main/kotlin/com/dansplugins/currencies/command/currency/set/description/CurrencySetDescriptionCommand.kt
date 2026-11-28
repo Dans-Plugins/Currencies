@@ -1,6 +1,12 @@
 package com.dansplugins.currencies.command.currency.set.description
 
 import com.dansplugins.currencies.Currencies
+import com.dansplugins.currencies.command.LeadingCurrencyLookup
+import com.dansplugins.currencies.command.NO_SUCH_CURRENCY_MESSAGE
+import com.dansplugins.currencies.command.isFirstArgQuoted
+import com.dansplugins.currencies.command.lookUpLeadingCurrency
+import com.dansplugins.currencies.command.runCommandTaskAsync
+import com.dansplugins.currencies.command.runCommandTaskSync
 import com.dansplugins.currencies.command.unquoteSafely
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
@@ -39,7 +45,8 @@ class CurrencySetDescriptionCommand(private val plugin: Currencies) : CommandExe
         if (conversable !is Player) return StringPrompt.END_OF_CONVERSATION
         if (input == null) return StringPrompt.END_OF_CONVERSATION
         if (input == "end") {
-            setCurrencyDescription(conversable, context.getSessionData("currency") as String, context.getSessionData("description") as? String ?: "")
+            val currencyId = context.getSessionData("currency") as? String ?: return StringPrompt.END_OF_CONVERSATION
+            setCurrencyDescription(conversable, CurrencyId(currencyId), context.getSessionData("description") as? String ?: "")
             return StringPrompt.END_OF_CONVERSATION
         }
         context.setSessionData("description", ((context.getSessionData("description") as? String)?.plus(" ") ?: "") + input)
@@ -70,43 +77,52 @@ class CurrencySetDescriptionCommand(private val plugin: Currencies) : CommandExe
             sender.sendMessage("${ChatColor.RED}Usage: /currency set description [currency name] (new description)")
             return true
         }
-        if (unquotedArgs.size < 2) {
+        // The currency cache is in memory, so it is safe to read here on the main thread.
+        val currencyService = plugin.services.currencyService
+        val (currency, rest) = when (val lookup = currencyService.lookUpLeadingCurrency(unquotedArgs, isFirstArgQuoted(args, unquotedArgs))) {
+            is LeadingCurrencyLookup.Found -> lookup.currency to lookup.rest
+            is LeadingCurrencyLookup.Failed -> {
+                sender.sendMessage(lookup.lookup.message)
+                return true
+            }
+        }
+        if (rest.isEmpty()) {
             val conversation = conversationFactory.buildConversation(sender)
-            conversation.context.setSessionData("currency", unquotedArgs[0])
+            conversation.context.setSessionData("currency", currency.id.value)
             conversation.begin()
             return true
         }
-        setCurrencyDescription(sender, unquotedArgs[0], unquotedArgs.drop(1).joinToString(" "))
+        setCurrencyDescription(sender, currency.id, rest.joinToString(" "))
         return true
     }
 
-    private fun setCurrencyDescription(player: Player, name: String, description: String) {
+    private fun setCurrencyDescription(player: Player, currencyId: CurrencyId, description: String) {
         val hasForcePermission = player.hasPermission("currencies.force.desc")
-        plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
+        plugin.runCommandTaskAsync(player, "changing the currency's description") {
             val playerId = MfPlayerId.fromBukkitPlayer(player)
             val factionService = plugin.medievalFactions.services.factionService
             val playerFaction = factionService.getFaction(playerId)
             val currencyService = plugin.services.currencyService
-            val currency = currencyService.getCurrency(CurrencyId(name)) ?: currencyService.getCurrency(name)
+            val currency = currencyService.getCurrency(currencyId)
             if (currency == null) {
-                player.sendMessage("${ChatColor.RED}There is no currency by that name.")
-                return@Runnable
+                player.sendMessage("${ChatColor.RED}$NO_SUCH_CURRENCY_MESSAGE")
+                return@runCommandTaskAsync
             }
             val role = playerFaction?.getRole(playerId)
             if (!hasForcePermission && (playerFaction?.id != currency.factionId || role == null || !role.hasPermission(playerFaction, plugin.factionPermissions.changeCurrencyDescription(currency.id)))) {
                 player.sendMessage("${ChatColor.RED}Your role in this faction does not give you permission to change the description of this currency.")
-                return@Runnable
+                return@runCommandTaskAsync
             }
             currencyService.save(currency.copy(description = description)).onFailure {
                 player.sendMessage("${ChatColor.RED}Failed to save currency.")
                 plugin.logger.log(Level.SEVERE, "Failed to save currency: ${it.reason.message}", it.reason.cause)
-                return@Runnable
+                return@runCommandTaskAsync
             }
             player.sendMessage("${ChatColor.GREEN}Currency description updated.")
-            plugin.server.scheduler.runTask(plugin, Runnable {
-                player.performCommand("currency info ${currency.id.value}")
-            })
-        })
+            plugin.runCommandTaskSync(player, "showing the updated currency") {
+                if (player.isOnline) player.performCommand("currency info ${currency.id.value}")
+            }
+        }
     }
 
     override fun onTabComplete(

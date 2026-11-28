@@ -3,6 +3,7 @@ package com.dansplugins.currencies.command.coinpurse
 import com.dansplugins.currencies.Currencies
 import com.dansplugins.currencies.balance.Balance
 import com.dansplugins.currencies.coinpurse.CoinpurseInventoryHolder
+import com.dansplugins.currencies.coinpurse.CoinpurseSaves
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
 import com.dansplugins.factionsystem.faction.MfFactionId
@@ -48,7 +49,9 @@ class CoinpurseCommandTest {
         every { hasPermission("currencies.coinpurse") } returns true
         every { uniqueId } returns UUID.randomUUID()
         every { location } returns this@CoinpurseCommandTest.location
+        every { isOnline } returns true
     }
+    private val coinpurseSaves = CoinpurseSaves()
 
     /**
      * A stand-in for the coinpurse inventory with a fixed number of free slots. Each stack is
@@ -63,6 +66,7 @@ class CoinpurseCommandTest {
 
     @BeforeEach
     fun setUp() {
+        every { plugin.coinpurseSaves } returns coinpurseSaves
         every { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) } answers {
             secondArg<Runnable>().run()
             mockk(relaxed = true)
@@ -225,5 +229,69 @@ class CoinpurseCommandTest {
     @Test
     fun `tab completion offers nothing`() {
         assertEquals(emptyList<String>(), coinpurseCommand.onTabComplete(sender, bukkitCommand, "coinpurse", emptyArray()))
+    }
+
+    /** Opening from the stored balance before a closed coinpurse's save lands would hand its coins out twice. */
+    @Test
+    fun `the coinpurse does not open while the last one closed is still being saved`() {
+        balancesOf(gold to 3)
+        coinpurseSaves.begin(sender.uniqueId)
+        assertEquals(listOf("${RED}Your coinpurse is still being saved. Try again in a moment."), messagesSentBy(sender))
+        verify(exactly = 0) { balanceService.getBalances(any()) }
+        verify(exactly = 0) { sender.openInventory(any<Inventory>()) }
+        coinpurseSaves.end(sender.uniqueId)
+        assertEquals(emptyList<String>(), messagesSentBy(sender))
+        verify { sender.openInventory(inventory) }
+    }
+
+    @Test
+    fun `a second coinpurse does not open while one is already open`() {
+        balancesOf(gold to 3)
+        every { sender.openInventory.topInventory.holder } returns mockk<CoinpurseInventoryHolder>(relaxed = true)
+        assertEquals(listOf("${RED}Your coinpurse is already open."), messagesSentBy(sender))
+        verify(exactly = 0) { sender.openInventory(any<Inventory>()) }
+    }
+
+    @Test
+    fun `a save that starts while the balances load stops the coinpurse opening`() {
+        val playerId = MfPlayerId.fromBukkitPlayer(sender)
+        every { balanceService.getBalances(any()) } answers {
+            coinpurseSaves.begin(sender.uniqueId)
+            listOf(Balance(playerId, gold.id, balance = 3))
+        }
+        every { currencyService.getCurrency(any<CurrencyId>()) } returns gold
+        assertEquals(listOf("${RED}Your coinpurse is still being saved. Try again in a moment."), messagesSentBy(sender))
+        verify(exactly = 0) { sender.openInventory(any<Inventory>()) }
+        assertEquals(emptyList<Pair<Material, Int>>(), contents)
+    }
+
+    @Test
+    fun `nothing is opened or dropped for a player who left while the balances loaded`() {
+        balancesOf(gold to 3)
+        every { sender.isOnline } returns false
+        messagesSentBy(sender)
+        verify(exactly = 0) { sender.openInventory(any<Inventory>()) }
+        assertEquals(emptyList<Pair<Material, Int>>(), dropped)
+    }
+
+    /** A maximum stack size of zero never brought the remaining balance down, hanging the main thread. */
+    @Test
+    fun `an item type whose maximum stack size is zero does not hang the server`() {
+        val unstackable = Currency(id = CurrencyId("air"), factionId = MfFactionId("faction"), name = "Air", item = item(Material.AIR))
+        balancesOf(unstackable to 3)
+        messagesSentBy(sender)
+        assertEquals(3, total(contents, Material.AIR))
+    }
+
+    @Test
+    fun `an unexpected error loading balances is reported in red and logged`() {
+        val error = IllegalStateException("database unavailable")
+        every { balanceService.getBalances(any()) } throws error
+        assertEquals(
+            listOf("${RED}Something went wrong while opening your coinpurse. The error has been logged for the server staff."),
+            messagesSentBy(sender)
+        )
+        verify { plugin.logger.log(java.util.logging.Level.SEVERE, any<String>(), error) }
+        verify(exactly = 0) { sender.openInventory(any<Inventory>()) }
     }
 }

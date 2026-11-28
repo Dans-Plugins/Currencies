@@ -45,6 +45,7 @@ class CurrencySetDescriptionCommandTest {
         every { hasPermission("currencies.desc") } returns permitted
         every { hasPermission("currencies.force.desc") } returns forced
         every { uniqueId } returns UUID.randomUUID()
+        every { isOnline } returns true
     }
 
     /**
@@ -77,6 +78,8 @@ class CurrencySetDescriptionCommandTest {
         // The CurrencyId value class is erased to its String value by the time mockk sees the argument.
         every { currencyService.getCurrency(any<CurrencyId>()) } answers { currencies.singleOrNull { it.id.value == firstArg<String>() } }
         every { currencyService.getCurrency(any<String>()) } answers { currencies.singleOrNull { it.name.equals(firstArg<String>(), ignoreCase = true) } }
+        // Names are matched against the whole list, so that a name shared by several currencies is reported as ambiguous.
+        every { currencyService.currencies } returns currencies.toList()
     }
 
     private fun playerFaction(
@@ -231,19 +234,38 @@ class CurrencySetDescriptionCommandTest {
         assertEquals(shinyGold.copy(description = "The official coin"), saved.captured)
     }
 
-    /**
-     * Characterizes current behaviour: without quotes only the first argument names the currency, so
-     * an unquoted multi-word name is not resolved.
-     */
+    /** #304: the leading arguments that name a currency are the currency, whether quoted or not. */
     @Test
-    fun `an unquoted multi-word currency name is not resolved`() {
+    fun `an unquoted multi-word currency name is resolved`() {
         currencyLookupReturns(shinyGold)
         playerFaction()
-        assertEquals(
-            listOf("${RED}There is no currency by that name."),
-            messagesSentBy(player(), "Shiny", "Gold", "The", "official", "coin")
-        )
+        val saved = savesSucceed()
+        messagesSentBy(player(), "Shiny", "Gold", "The", "official", "coin")
+        assertEquals(shinyGold.copy(description = "The official coin"), saved.captured)
+    }
+
+    @Test
+    fun `an unquoted name that could mean two currencies is refused without changing either`() {
+        val goldCoin = Currency(id = CurrencyId("gold-coin"), factionId = MfFactionId("faction"), name = "Gold Coin", item = mockk(relaxed = true))
+        currencyLookupReturns(gold, goldCoin)
+        playerFaction()
+        val messages = messagesSentBy(player(), "Gold", "Coin", "is", "shiny")
+        assertEquals(1, messages.size)
+        assertTrue(messages.single().startsWith("${RED}That could mean more than one currency"), messages.single())
         verify(exactly = 0) { currencyService.save(any()) }
+    }
+
+    @Test
+    fun `an unexpected error is reported in red and logged instead of escaping the task`() {
+        currencyLookupReturns(gold)
+        playerFaction()
+        val error = IllegalStateException("boom")
+        every { currencyService.save(any()) } throws error
+        assertEquals(
+            listOf("${RED}Something went wrong while changing the currency's description. The error has been logged for the server staff."),
+            messagesSentBy(player(), "Gold", "Shiny")
+        )
+        verify { plugin.logger.log(java.util.logging.Level.SEVERE, any<String>(), error) }
     }
 
     @Test
@@ -298,9 +320,10 @@ class CurrencySetDescriptionCommandTest {
 
     @Test
     fun `omitting the description prompts for it instead of saving`() {
+        currencyLookupReturns(gold)
         val sender = player()
         val conversation = conversationStartedBy(sender, "Gold")
-        assertEquals("Gold", conversation.context.getSessionData("currency"))
+        assertEquals("gold", conversation.context.getSessionData("currency"))
         verify(exactly = 0) { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
         verify(exactly = 0) { currencyService.save(any()) }
     }

@@ -2,6 +2,8 @@ package com.dansplugins.currencies.command.coinpurse
 
 import com.dansplugins.currencies.Currencies
 import com.dansplugins.currencies.coinpurse.CoinpurseInventoryHolder
+import com.dansplugins.currencies.command.runCommandTaskAsync
+import com.dansplugins.currencies.command.runCommandTaskSync
 import com.dansplugins.factionsystem.player.MfPlayerId
 import org.bukkit.ChatColor.RED
 import org.bukkit.command.Command
@@ -21,17 +23,22 @@ class CoinpurseCommand(private val plugin: Currencies) : CommandExecutor, TabCom
             sender.sendMessage("${RED}You must be a player to open your coinpurse.")
             return true
         }
+        if (!canOpenCoinpurse(sender)) return true
         val currencyService = plugin.services.currencyService
         val balanceService = plugin.services.balanceService
-        plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
+        plugin.runCommandTaskAsync(sender, "opening your coinpurse") {
             val balances = balanceService.getBalances(MfPlayerId.fromBukkitPlayer(sender)).mapNotNull { balance ->
                 currencyService.getCurrency(balance.currencyId)?.let { currency -> currency to balance.balance }
             }
-            plugin.server.scheduler.runTask(plugin, Runnable {
+            plugin.runCommandTaskSync(sender, "opening your coinpurse") {
+                // Checked again: the player may have left, or opened a coinpurse, while the balances loaded.
+                if (!sender.isOnline || !canOpenCoinpurse(sender)) return@runCommandTaskSync
                 val coinpurseHolder = CoinpurseInventoryHolder(plugin)
                 balances.forEach { (currency, balance) ->
                     val currencyItem = currency.item
-                    val maxStackSize = currencyItem.type.maxStackSize
+                    // A stack size below 1 (an item type that cannot stack in an inventory) would never
+                    // bring the remaining balance down, and would hang the server in this loop.
+                    val maxStackSize = currencyItem.type.maxStackSize.coerceAtLeast(1)
                     var remaining = balance
                     while (remaining > 0) {
                         // Each stack is added at its final size so that anything which does not fit
@@ -47,8 +54,25 @@ class CoinpurseCommand(private val plugin: Currencies) : CommandExecutor, TabCom
                     }
                 }
                 sender.openInventory(coinpurseHolder.inventory)
-            })
-        })
+            }
+        }
+        return true
+    }
+
+    /**
+     * A coinpurse is filled from the stored balance, so it must not open while another is open or
+     * one just closed is still being saved: the stored balance would not yet reflect the coins
+     * taken out of it, and they would be handed out twice.
+     */
+    private fun canOpenCoinpurse(player: Player): Boolean {
+        if (player.openInventory.topInventory.holder is CoinpurseInventoryHolder) {
+            player.sendMessage("${RED}Your coinpurse is already open.")
+            return false
+        }
+        if (plugin.coinpurseSaves.isSaving(player.uniqueId)) {
+            player.sendMessage("${RED}Your coinpurse is still being saved. Try again in a moment.")
+            return false
+        }
         return true
     }
 

@@ -1,6 +1,9 @@
 package com.dansplugins.currencies.command.currency.retire
 
 import com.dansplugins.currencies.Currencies
+import com.dansplugins.currencies.command.CurrencyLookup
+import com.dansplugins.currencies.command.lookUpCurrency
+import com.dansplugins.currencies.command.runCommandTaskAsync
 import com.dansplugins.currencies.command.unquoteSafely
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
@@ -38,18 +41,21 @@ class CurrencyRetireCommand(private val plugin: Currencies) : CommandExecutor, T
             return true
         }
         val unquotedArgs = args.unquoteSafely()
-        plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
+        plugin.runCommandTaskAsync(sender, "retiring the currency") {
             val isConfirm = unquotedArgs.size > 1 && unquotedArgs.last().equals("confirm", ignoreCase = true)
             val currencyService = plugin.services.currencyService
-            val currency = currencyService.getCurrency(CurrencyId(unquotedArgs[0]))
-                ?: currencyService.getCurrency(unquotedArgs.dropLast(if (isConfirm) 1 else 0).joinToString(" "))
-            if (currency == null) {
-                sender.sendMessage("${BukkitChatColor.RED}There is no currency by that name.")
-                return@Runnable
+            val lookup = currencyService.getCurrency(CurrencyId(unquotedArgs[0]))?.let { CurrencyLookup.Found(it) }
+                ?: currencyService.lookUpCurrency(unquotedArgs.dropLast(if (isConfirm) 1 else 0).joinToString(" "))
+            val currency = when (lookup) {
+                is CurrencyLookup.Found -> lookup.currency
+                is CurrencyLookup.Failure -> {
+                    sender.sendMessage(lookup.message)
+                    return@runCommandTaskAsync
+                }
             }
             if (currency.status != ACTIVE) {
                 sender.sendMessage("${BukkitChatColor.RED}That currency is no longer active.")
-                return@Runnable
+                return@runCommandTaskAsync
             }
             val playerId = MfPlayerId.fromBukkitPlayer(sender)
             val factionService = plugin.medievalFactions.services.factionService
@@ -61,13 +67,13 @@ class CurrencyRetireCommand(private val plugin: Currencies) : CommandExecutor, T
                 )
             ) {
                 sender.sendMessage("${BukkitChatColor.RED}Your role in this faction does not give you permission to retire this currency.")
-                return@Runnable
+                return@runCommandTaskAsync
             }
             if (isConfirm) {
                 currencyService.save(currency.copy(status = RETIRED)).onFailure {
                     sender.sendMessage("${BukkitChatColor.RED}Failed to save currency.")
                     plugin.logger.log(SEVERE, "Failed to save currency: ${it.reason.message}", it.reason.cause)
-                    return@Runnable
+                    return@runCommandTaskAsync
                 }
                 sender.sendMessage("${BukkitChatColor.GREEN}Currency retired.")
                 playerFaction.sendMessage("Currency retired", "The currency ${currency.name} was retired, and will no longer be minted.")
@@ -81,7 +87,7 @@ class CurrencyRetireCommand(private val plugin: Currencies) : CommandExecutor, T
                     }
                 )
             }
-        })
+        }
         return true
     }
 

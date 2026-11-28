@@ -45,6 +45,7 @@ class CurrencySetNameCommandTest {
         every { hasPermission("currencies.rename") } returns permitted
         every { hasPermission("currencies.force.rename") } returns forced
         every { uniqueId } returns UUID.randomUUID()
+        every { isOnline } returns true
     }
 
     /**
@@ -77,6 +78,8 @@ class CurrencySetNameCommandTest {
         // The CurrencyId value class is erased to its String value by the time mockk sees the argument.
         every { currencyService.getCurrency(any<CurrencyId>()) } answers { currencies.singleOrNull { it.id.value == firstArg<String>() } }
         every { currencyService.getCurrency(any<String>()) } answers { currencies.singleOrNull { it.name.equals(firstArg<String>(), ignoreCase = true) } }
+        // Names are matched against the whole list, so that a name shared by several currencies is reported as ambiguous.
+        every { currencyService.currencies } returns currencies.toList()
     }
 
     private fun playerFaction(
@@ -258,19 +261,114 @@ class CurrencySetNameCommandTest {
         assertEquals(shinyGold.copy(name = "Dull Gold"), saved.captured)
     }
 
-    /**
-     * Characterizes current behaviour: without quotes only the first argument names the currency, so
-     * an unquoted multi-word name is not resolved.
-     */
+    /** #304: the leading arguments that name a currency are the currency, whether quoted or not. */
     @Test
-    fun `an unquoted multi-word currency name is not resolved`() {
+    fun `an unquoted multi-word currency name is resolved`() {
         currencyLookupReturns(shinyGold)
         playerFaction()
+        val saved = savesSucceed()
         assertEquals(
-            listOf("${RED}There is no currency by that name."),
+            listOf("${GREEN}Currency name changed from Shiny Gold to Dull Gold."),
             messagesSentBy(player(), "Shiny", "Gold", "Dull", "Gold")
         )
+        assertEquals(shinyGold.copy(name = "Dull Gold"), saved.captured)
+    }
+
+    /**
+     * #304: with both `Gold` and `Gold Coin`, `/currency rename Gold Coin Silver Coin` used to rename
+     * `Gold` to `Coin Silver Coin`. Either reading is possible, so nothing is renamed.
+     */
+    @Test
+    fun `an unquoted name that could mean two currencies is refused without renaming either`() {
+        val goldCoin = Currency(id = CurrencyId("gold-coin"), factionId = MfFactionId("faction"), name = "Gold Coin", item = mockk(relaxed = true))
+        currencyLookupReturns(gold, goldCoin)
+        playerFaction()
+        assertEquals(
+            listOf(
+                "${RED}That could mean more than one currency: Gold (id gold), Gold Coin (id gold-coin). " +
+                    "Wrap the currency's name in double quotes, or give its id instead."
+            ),
+            messagesSentBy(player(forced = true), "Gold", "Coin", "Silver", "Coin")
+        )
         verify(exactly = 0) { currencyService.save(any()) }
+        verify(exactly = 0) { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
+    }
+
+    @Test
+    fun `quoting the currency name settles which currency is meant`() {
+        val goldCoin = Currency(id = CurrencyId("gold-coin"), factionId = MfFactionId("faction"), name = "Gold Coin", item = mockk(relaxed = true))
+        currencyLookupReturns(gold, goldCoin)
+        playerFaction()
+        val saved = savesSucceed()
+        messagesSentBy(player(), "\"Gold", "Coin\"", "Silver", "Coin")
+        assertEquals(goldCoin.copy(name = "Silver Coin"), saved.captured)
+    }
+
+    @Test
+    fun `a currency name shared by several currencies is reported as ambiguous rather than missing`() {
+        val otherGold = Currency(id = CurrencyId("other-gold"), factionId = MfFactionId("faction"), name = "GOLD", item = mockk(relaxed = true))
+        currencyLookupReturns(gold, otherGold)
+        playerFaction()
+        val messages = messagesSentBy(player(), "Gold", "Platinum")
+        assertEquals(1, messages.size)
+        assertTrue(messages.single().startsWith("${RED}That could mean more than one currency"), messages.single())
+        verify(exactly = 0) { currencyService.save(any()) }
+    }
+
+    /** The clash check used getCurrency(name), which answers null when two currencies already share the name. */
+    @Test
+    fun `a new name already held by several other currencies is refused`() {
+        val otherSilver = Currency(id = CurrencyId("other-silver"), factionId = MfFactionId("faction"), name = "SILVER", item = mockk(relaxed = true))
+        currencyLookupReturns(gold, silver, otherSilver)
+        playerFaction()
+        assertEquals(
+            listOf("${RED}There is already a currency with that name."),
+            messagesSentBy(player(), "Gold", "Silver")
+        )
+        verify(exactly = 0) { currencyService.save(any()) }
+    }
+
+    /** Bukkit hands a trailing space over as an empty argument, which used to rename the currency to an empty name. */
+    @Test
+    fun `a trailing space prompts for the new name instead of renaming to an empty name`() {
+        currencyLookupReturns(gold)
+        val sender = player()
+        val conversation = conversationStartedBy(sender, "Gold", "")
+        assertEquals("gold", conversation.context.getSessionData("currency"))
+        verify(exactly = 0) { currencyService.save(any()) }
+    }
+
+    @Test
+    fun `a blank prompted name is refused`() {
+        currencyLookupReturns(gold)
+        playerFaction()
+        val sender = player()
+        val messages = mutableListOf<String>()
+        every { sender.sendMessage(capture(messages)) } returns Unit
+        val conversation = conversationStartedBy(sender, "Gold")
+        captureAndRunScheduledTasks { conversation.acceptInput("   ") }
+        assertTrue(messages.contains("${RED}The new name of a currency cannot be blank."))
+        verify(exactly = 0) { currencyService.save(any()) }
+    }
+
+    @Test
+    fun `an unquoted multi-word currency name with no new name prompts for it`() {
+        currencyLookupReturns(shinyGold)
+        val conversation = conversationStartedBy(player(), "Shiny", "Gold")
+        assertEquals("shiny-gold", conversation.context.getSessionData("currency"))
+    }
+
+    @Test
+    fun `an unexpected error is reported in red and logged instead of escaping the task`() {
+        currencyLookupReturns(gold)
+        playerFaction()
+        val error = IllegalStateException("boom")
+        every { currencyService.save(any()) } throws error
+        assertEquals(
+            listOf("${RED}Something went wrong while renaming the currency. The error has been logged for the server staff."),
+            messagesSentBy(player(), "Gold", "Platinum")
+        )
+        verify { plugin.logger.log(java.util.logging.Level.SEVERE, any<String>(), error) }
     }
 
     @Test
@@ -335,9 +433,11 @@ class CurrencySetNameCommandTest {
 
     @Test
     fun `omitting the new name prompts for it instead of renaming`() {
+        currencyLookupReturns(gold)
         val sender = player()
         val conversation = conversationStartedBy(sender, "Gold")
-        assertEquals("Gold", conversation.context.getSessionData("currency"))
+        // The prompt keeps the currency's id, so it still finds the currency if its name changes meanwhile.
+        assertEquals("gold", conversation.context.getSessionData("currency"))
         verify(exactly = 0) { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
         verify(exactly = 0) { currencyService.save(any()) }
     }

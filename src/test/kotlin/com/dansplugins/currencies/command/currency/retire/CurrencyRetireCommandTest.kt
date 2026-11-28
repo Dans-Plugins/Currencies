@@ -69,6 +69,8 @@ class CurrencyRetireCommandTest {
         // The CurrencyId value class is erased to its String value by the time mockk sees the argument.
         every { currencyService.getCurrency(any<CurrencyId>()) } answers { currencies.singleOrNull { it.id.value == firstArg<String>() } }
         every { currencyService.getCurrency(any<String>()) } answers { currencies.singleOrNull { it.name.equals(firstArg<String>(), ignoreCase = true) } }
+        // Names are matched against the whole list, so that a name shared by several currencies is reported as ambiguous.
+        every { currencyService.currencies } returns currencies.toList()
     }
 
     private fun factionOwning(
@@ -300,5 +302,29 @@ class CurrencyRetireCommandTest {
             emptyList<String>(),
             retireCommand.onTabComplete(mockk(relaxed = true), bukkitCommand, "retire", arrayOf("Gold", "co"))
         )
+    }
+
+    @Test
+    fun `a name shared by several currencies is refused as ambiguous and nothing is retired`() {
+        val otherGold = gold.copy(id = CurrencyId("other-gold"), name = "GOLD")
+        currencyLookupReturns(gold, otherGold)
+        factionOwning(gold)
+        val messages = messagesSentBy(player(), "Gold", "confirm")
+        assertEquals(1, messages.size)
+        assertTrue(messages.single().startsWith("${BukkitChatColor.RED}That could mean more than one currency"), messages.single())
+        verify(exactly = 0) { currencyService.save(any()) }
+    }
+
+    @Test
+    fun `an unexpected error is reported in red and logged instead of escaping the task`() {
+        currencyLookupReturns(gold)
+        val error = IllegalStateException("boom")
+        every { plugin.medievalFactions.services.factionService.getFaction(any<MfPlayerId>()) } throws error
+        assertEquals(
+            listOf("${BukkitChatColor.RED}Something went wrong while retiring the currency. The error has been logged for the server staff."),
+            messagesSentBy(player(), "Gold", "confirm")
+        )
+        verify { plugin.logger.log(java.util.logging.Level.SEVERE, any<String>(), error) }
+        verify(exactly = 0) { currencyService.save(any()) }
     }
 }
