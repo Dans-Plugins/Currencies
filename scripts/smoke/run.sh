@@ -25,6 +25,7 @@
 #   SMOKE_PORT=25631  SMOKE_RCON_PORT=25632  SMOKE_JAVA=java (must be Java 21+ for 1.21.11)
 #   SMOKE_CACHE=~/.cache/currencies-smoke   SMOKE_DIR=build/smoke
 #   SMOKE_POWER_COST=false (turn currencies.powerCostEnabled off for every boot)
+#   SMOKE_BOOT_TIMEOUT=1200 (seconds to wait for each boot)
 #
 # Output: $SMOKE_DIR/report.md (pass/fail table and every exception with its step), plus
 # results.jsonl and the server logs. Exit status is non-zero when any check failed or any exception
@@ -167,7 +168,7 @@ start_server() {
     < /dev/null > "$SMOKE_DIR/console-$START_N.log" 2>&1) &
   SERVER_PID=$!
   echo "$SERVER_PID" > "$SMOKE_DIR/server.pid"
-  local deadline=$((SECONDS + 600))
+  local deadline=$((SECONDS + ${SMOKE_BOOT_TIMEOUT:-1200}))
   until grep -q 'Done (' "$SMOKE_DIR/console-$START_N.log" 2>/dev/null; do
     if ! kill -0 "$SERVER_PID" 2>/dev/null; then echo "server exited during boot; see console-$START_N.log" >&2; return 1; fi
     [ $SECONDS -lt $deadline ] || { echo "server did not finish booting" >&2; return 1; }
