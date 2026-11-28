@@ -8,6 +8,8 @@ import com.dansplugins.currencies.currency.CurrencyService
 import com.dansplugins.currencies.currency.JooqCurrencyRepository
 import com.dansplugins.currencies.listener.*
 import com.dansplugins.currencies.permission.CurrenciesFactionPermissions
+import com.dansplugins.currencies.permission.CurrencyPermissionRepair
+import com.dansplugins.currencies.permission.MfCopies
 import com.dansplugins.currencies.service.Services
 import com.dansplugins.currencies.trace.TraceClient
 import com.dansplugins.currencies.trace.TraceReportingCommand
@@ -160,7 +162,7 @@ class Currencies : JavaPlugin() {
         factionService.factions.forEach { faction ->
             if (!faction.defaultPermissions.containsKey(factionPermissions.createCurrency)) {
                 factionService.save(
-                    faction.copy(
+                    MfCopies.faction(faction,
                         defaultPermissionsByName = faction.defaultPermissionsByName + mapOf(
                             medievalFactions.factionPermissions.setRolePermission(factionPermissions.createCurrency).name to false,
                             factionPermissions.createCurrency.name to false
@@ -185,7 +187,7 @@ class Currencies : JavaPlugin() {
                                     put(factionPermissions.createCurrency.name, true)
                                 }
                             }
-                            role.copy(permissionsByName = role.permissionsByName + permissionsToAdd)
+                            MfCopies.role(role, permissionsByName = role.permissionsByName + permissionsToAdd)
                         })
                     )
                 ).onFailure {
@@ -196,6 +198,8 @@ class Currencies : JavaPlugin() {
             }
         }
         logger.info("Added Currencies faction permissions to $factionsUpdated factions.")
+
+        CurrencyPermissionRepair(this).run()
 
         registerListeners(
             BlockPlaceListener(this),

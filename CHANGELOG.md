@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- `/currency create` works again. From 3.5.0 it failed every time with a `NullPointerException` in the server log and nothing said to the player (reported by a player). The faction's per-currency permissions are saved before the currency (#254), but they were built through Medieval Factions' permission parser, which looks the currency up and could not find one not yet saved. The permission names are now built from the currency's ID alone. Nothing was saved by a failed attempt, so no currency was left behind.
+- `/currency create`, `/currency mint`, faction creation and the startup permission check no longer fail with `NoSuchMethodError` on Medieval Factions 10.x and 11.x. Currencies is compiled against Medieval Factions 5.5.0 and changed factions, roles and players through their Kotlin `copy` methods, whose signatures changed when Medieval Factions added properties (to factions by 10.2.0, to roles in 11.1.0 and to players in 11.2.0). Each change now goes through the running version's own `copy`, found at runtime, so every version from 5.8 to 11.2.0 is handled. On 11.x, a new faction no longer logs "Could not pass event FactionCreateEvent", and the default role permissions for creating currencies are set again.
+- `/currency mint` hands back the item cost whenever recording the mint fails, including on an unexpected error. Before, an error thrown while the power cost was saved (as on Medieval Factions 11.2.0) left the items taken and no coins given.
+- Any other error in `/currency create` or `/currency mint` is now logged and reported to the player instead of leaving only a task exception in the console.
+- Two currencies can no longer share a name. The name check in `/currency create` found nothing when two currencies already shared a name, and two creations at once could both pass it. The check now sees every currency, and is made again under a lock as the currency is saved. A name made only of `--rename`/`--no-rename` is refused with the usage message. `/currency mint` with a name several currencies share says so and lists their IDs.
+
+### Added
+- At startup, an active currency whose faction holds none of its permissions (which a failed `/currency create` from before 3.5.0 could leave behind) has them set up as `/currency create` would have: denied by default and granted to every role that may create currencies. Only missing permissions are added; no currency, balance or existing permission is changed. Currency names held by more than one currency are logged as a warning and left unchanged.
+
 ## [3.11.0] – 2026-11-20
 
 ### Fixed

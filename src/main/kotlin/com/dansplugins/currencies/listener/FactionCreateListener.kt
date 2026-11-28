@@ -1,6 +1,7 @@
 package com.dansplugins.currencies.listener
 
 import com.dansplugins.currencies.Currencies
+import com.dansplugins.currencies.permission.MfCopies
 import com.dansplugins.factionsystem.event.faction.FactionCreateEvent
 import org.bukkit.event.EventHandler
 import org.bukkit.event.Listener
@@ -12,7 +13,7 @@ class FactionCreateListener(private val plugin: Currencies) : Listener {
         val medievalFactions = plugin.medievalFactions
         val medievalFactionsPermissions = medievalFactions.factionPermissions
         val currenciesPermissions = plugin.factionPermissions
-        event.faction = event.faction.copy(
+        event.faction = MfCopies.faction(event.faction,
             defaultPermissionsByName = event.faction.defaultPermissionsByName + mapOf(
                 medievalFactionsPermissions.setRolePermission(currenciesPermissions.createCurrency).name to false,
                 currenciesPermissions.createCurrency.name to false
@@ -38,7 +39,7 @@ class FactionCreateListener(private val plugin: Currencies) : Listener {
                         put(currenciesPermissions.createCurrency.name, true)
                     }
                 }
-                role.copy(permissionsByName = role.permissionsByName + permissionsToAdd)
+                MfCopies.role(role, permissionsByName = role.permissionsByName + permissionsToAdd)
             })
         )
     }

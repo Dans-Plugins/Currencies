@@ -25,7 +25,7 @@ This plugin is supported on the Minecraft versions listed in [`minecraft-version
 
 This plugin depends on [Medieval Factions](https://github.com/Dans-Plugins/Medieval-Factions) in order to work.
 
-**Compatibility:** Currencies v3.10.0 was enabled against [Medieval Factions](https://github.com/Dans-Plugins/Medieval-Factions) 11.0.0 by the [dependents gate](https://github.com/Dans-Plugins/release-gates/actions/runs/44231793917) before Medieval Factions 11.0.0 was published.
+**Compatibility:** Currencies v3.10.0 was enabled against [Medieval Factions](https://github.com/Dans-Plugins/Medieval-Factions) 11.0.0 by the [dependents gate](https://github.com/Dans-Plugins/release-gates/actions/runs/44231793917) before Medieval Factions 11.0.0 was published. `/currency create`, `/currency mint` and faction creation were checked on live servers against Medieval Factions 7.0.0 and 11.2.0; Currencies 3.5.0 to 3.11.0 cannot create currencies on any Medieval Factions version, and 3.11.0 and earlier cannot mint on 11.2.0 while minting costs power.
 
 **Other Medieval Factions expansions:** [Fiefs](https://github.com/Dans-Plugins/Fiefs) (sub-factions), [Democracy](https://github.com/Dans-Plugins/Democracy) (elections), [Bluemap_MedievalFactions](https://github.com/Dans-Plugins/Bluemap_MedievalFactions) (claims on a BlueMap web map). All of them are listed in the [Medieval Factions README](https://github.com/Dans-Plugins/Medieval-Factions#expansions).
 

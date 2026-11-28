@@ -5,6 +5,7 @@ import com.dansplugins.currencies.command.unquoteSafely
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
 import com.dansplugins.currencies.currency.CurrencyStatus.ACTIVE
+import com.dansplugins.currencies.permission.MfCopies
 import com.dansplugins.factionsystem.player.MfPlayer
 import com.dansplugins.factionsystem.player.MfPlayerId
 import dev.forkhandles.result4k.Failure
@@ -38,7 +39,7 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
         val powerCostEnabled = plugin.config.getBoolean("currencies.powerCostEnabled")
         val powerCost = plugin.config.getDouble("currencies.powerCost")
         val itemCostEnabled = plugin.config.getBoolean("currencies.itemCostEnabled")
-        plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
+        plugin.server.scheduler.runTaskAsynchronously(plugin, guardedTask(sender) Runnable@{
             val parsedAmount = if (unquotedArgs.size > 1) unquotedArgs.last().toIntOrNull() else null
             val lastArgOffset = if (parsedAmount == null) 0 else 1
             val amount = parsedAmount ?: 1
@@ -51,7 +52,13 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
             val currency = currencyService.getCurrency(CurrencyId(unquotedArgs[0]))
                 ?: currencyService.getCurrency(unquotedArgs.dropLast(lastArgOffset).joinToString(" "))
             if (currency == null) {
-                sender.sendMessage("${RED}There is no currency by that name.")
+                val sharingName = currencyService.getCurrenciesByName(unquotedArgs.dropLast(lastArgOffset).joinToString(" "))
+                if (sharingName.size > 1) {
+                    // getCurrency(name) finds nothing when several currencies share the name.
+                    sender.sendMessage("${RED}More than one currency has that name. Use the currency's ID instead: ${sharingName.joinToString { it.id.value }}")
+                } else {
+                    sender.sendMessage("${RED}There is no currency by that name.")
+                }
                 return@Runnable
             }
             if (currency.status != ACTIVE) {
@@ -79,7 +86,7 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
                     return@Runnable
                 }
             }
-            plugin.server.scheduler.runTask(plugin, Runnable syncTask@{
+            plugin.server.scheduler.runTask(plugin, guardedTask(sender) syncTask@{
                 if (itemCostEnabled) {
                     if (!sender.inventory.containsAtLeast(ItemStack(currency.item.type), amount)) {
                         sender.sendMessage("${RED}You need at least $amount x ${currency.item.type.toString().lowercase().replace('_', ' ')} to mint $amount ${currency.name}")
@@ -90,7 +97,15 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
                     sender.inventory.removeItem(ItemStack(currency.item.type, amount))
                 }
                 plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
-                    val recorded = recordMint(sender, mfPlayer, currency, amount, powerCostEnabled, powerCost)
+                    // Anything thrown here (such as a NoSuchMethodError from a Medieval Factions API
+                    // change) counts as a failed mint, so that the items taken above are handed back.
+                    val recorded = try {
+                        recordMint(sender, mfPlayer, currency, amount, powerCostEnabled, powerCost)
+                    } catch (e: Throwable) {
+                        plugin.logger.log(SEVERE, "Failed to mint $amount ${currency.name}: $e", e)
+                        sender.sendMessage("${RED}Something went wrong, so nothing was minted. Please tell a server administrator.")
+                        false
+                    }
                     plugin.server.scheduler.runTask(plugin, Runnable {
                         // Coins are only given once the cost and the minted total have both been saved (#296).
                         if (recorded) {
@@ -138,7 +153,7 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
                 sender.sendMessage("${RED}You need at least $powerRequired power to mint $amount ${currency.name}")
                 return false
             }
-            when (val result = playerService.save(current.copy(power = current.power - powerRequired))) {
+            when (val result = playerService.save(MfCopies.player(current, current.power - powerRequired))) {
                 is Success -> Unit
                 is Failure -> {
                     sender.sendMessage("${RED}Failed to save player information.")
@@ -177,9 +192,22 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
     private fun refundPower(snapshot: MfPlayer, powerRequired: Double) {
         val playerService = plugin.medievalFactions.services.playerService
         val current = playerService.getPlayer(snapshot.id) ?: snapshot
-        val result = playerService.save(current.copy(power = current.power + powerRequired))
+        val result = playerService.save(MfCopies.player(current, current.power + powerRequired))
         if (result is Failure) {
             plugin.logger.log(SEVERE, "Failed to refund $powerRequired power to ${snapshot.name} after a failed mint: ${result.reason.message}", result.reason.cause)
+        }
+    }
+
+    /**
+     * A task that reports anything thrown by [block] to the log and tells [sender], rather than
+     * leaving only an unexplained task exception in the console.
+     */
+    private fun guardedTask(sender: Player, block: () -> Unit) = Runnable {
+        try {
+            block()
+        } catch (e: Throwable) {
+            plugin.logger.log(SEVERE, "Failed to run /currency mint: $e", e)
+            sender.sendMessage("${RED}Something went wrong, so nothing was minted. Please tell a server administrator.")
         }
     }
 

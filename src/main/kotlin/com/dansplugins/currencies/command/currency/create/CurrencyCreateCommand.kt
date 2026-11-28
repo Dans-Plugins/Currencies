@@ -5,6 +5,7 @@ import com.dansplugins.currencies.command.unquoteSafely
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
 import com.dansplugins.factionsystem.player.MfPlayerId
+import com.dansplugins.factionsystem.failure.ServiceFailureType.CONFLICT
 import dev.forkhandles.result4k.onFailure
 import net.md_5.bungee.api.ChatColor
 import net.md_5.bungee.api.chat.ClickEvent
@@ -80,71 +81,76 @@ class CurrencyCreateCommand(private val plugin: Currencies) : CommandExecutor, T
                 item.itemMeta = itemMeta
             }
         }
-        val medievalFactions = plugin.medievalFactions
+        if (currencyName.isBlank()) {
+            sender.sendMessage("${RED}Usage: /currency create [currency name] (--rename|--no-rename)")
+            return true
+        }
         plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
-            val factionService = medievalFactions.services.factionService
-            val playerId = MfPlayerId.fromBukkitPlayer(sender)
-            val faction = factionService.getFaction(playerId)
-            if (faction == null) {
-                sender.sendMessage("${RED}You must be in a faction to create a currency.")
-                return@Runnable
+            try {
+                createCurrency(sender, currencyId, currencyName, item)
+            } catch (e: Throwable) {
+                // Nothing that goes wrong here may reach the console as an unexplained task
+                // exception while the player hears nothing, as the NullPointerException behind a
+                // player report did. Throwable rather than Exception, so that a NoSuchMethodError
+                // from a Medieval Factions API change is caught and reported too.
+                plugin.logger.log(SEVERE, "Failed to create currency $currencyName: $e", e)
+                val saved = plugin.services.currencyService.getCurrency(currencyId) != null
+                sender.sendMessage(
+                    if (saved) "${RED}The currency was created, but something went wrong afterwards. Please tell a server administrator."
+                    else "${RED}Something went wrong, so the currency was not created. Please tell a server administrator."
+                )
             }
-            val role = faction.getRole(playerId)
-            if (role == null || !role.hasPermission(faction, plugin.factionPermissions.createCurrency)) {
-                sender.sendMessage("${RED}Your role in this faction does not give you permission to create currencies.")
-                return@Runnable
-            }
-            val currencyService = plugin.services.currencyService
-            val existingCurrency = currencyService.getCurrency(currencyName)
-            if (existingCurrency != null) {
-                sender.sendMessage("${RED}There is already a currency with that name.")
-                return@Runnable
-            }
-            factionService.save(faction.copy(
-                defaultPermissionsByName = faction.defaultPermissionsByName + mapOf(
-                    plugin.factionPermissions.retireCurrency(currencyId).name to false,
-                    plugin.factionPermissions.changeCurrencyName(currencyId).name to false,
-                    plugin.factionPermissions.changeCurrencyDescription(currencyId).name to false,
-                    plugin.factionPermissions.mintCurrency(currencyId).name to false,
-                    medievalFactions.factionPermissions.setRolePermission(plugin.factionPermissions.retireCurrency(currencyId)).name to false,
-                    medievalFactions.factionPermissions.setRolePermission(plugin.factionPermissions.changeCurrencyName(currencyId)).name to false,
-                    medievalFactions.factionPermissions.setRolePermission(plugin.factionPermissions.changeCurrencyDescription(currencyId)).name to false,
-                    medievalFactions.factionPermissions.setRolePermission(plugin.factionPermissions.mintCurrency(currencyId)).name to false
-                ),
-                roles = faction.roles.copy(roles = faction.roles.map {
-                    if (it.hasPermission(faction, plugin.factionPermissions.createCurrency)) {
-                        it.copy(permissionsByName = it.permissionsByName + mapOf(
-                            plugin.factionPermissions.retireCurrency(currencyId).name to true,
-                            plugin.factionPermissions.changeCurrencyName(currencyId).name to true,
-                            plugin.factionPermissions.changeCurrencyDescription(currencyId).name to true,
-                            plugin.factionPermissions.mintCurrency(currencyId).name to true,
-                            medievalFactions.factionPermissions.setRolePermission(plugin.factionPermissions.retireCurrency(currencyId)).name to true,
-                            medievalFactions.factionPermissions.setRolePermission(plugin.factionPermissions.changeCurrencyName(currencyId)).name to true,
-                            medievalFactions.factionPermissions.setRolePermission(plugin.factionPermissions.changeCurrencyDescription(currencyId)).name to true,
-                            medievalFactions.factionPermissions.setRolePermission(plugin.factionPermissions.mintCurrency(currencyId)).name to true
-                        ))
-                    } else {
-                        it
-                    }
-                })
-            )).onFailure {
-                sender.sendMessage("${RED}Failed to save faction.")
-                plugin.logger.log(SEVERE, "Failed to save faction: ${it.reason.message}", it.reason.cause)
-                return@Runnable
-            }
-            currencyService.save(Currency(
-                id = currencyId,
-                name = currencyName,
-                factionId = faction.id,
-                item = item
-            )).onFailure {
-                sender.sendMessage("${RED}Failed to save currency.")
-                plugin.logger.log(SEVERE, "Failed to save currency: ${it.reason.message}", it.reason.cause)
-                return@Runnable
-            }
-            sender.sendMessage("${GREEN}Currency created.")
         })
         return true
+    }
+
+    private fun createCurrency(sender: Player, currencyId: CurrencyId, currencyName: String, item: ItemStack) {
+        val factionService = plugin.medievalFactions.services.factionService
+        val playerId = MfPlayerId.fromBukkitPlayer(sender)
+        val faction = factionService.getFaction(playerId)
+        if (faction == null) {
+            sender.sendMessage("${RED}You must be in a faction to create a currency.")
+            return
+        }
+        val role = faction.getRole(playerId)
+        if (role == null || !role.hasPermission(faction, plugin.factionPermissions.createCurrency)) {
+            sender.sendMessage("${RED}Your role in this faction does not give you permission to create currencies.")
+            return
+        }
+        val currencyService = plugin.services.currencyService
+        // isNameTaken rather than getCurrency(name), which finds nothing when two currencies share a name.
+        if (currencyService.isNameTaken(currencyName)) {
+            sender.sendMessage("${RED}There is already a currency with that name.")
+            return
+        }
+        // The faction's per-currency permissions are saved before the currency, so that a failed
+        // faction save leaves no currency behind without them (#254). Their names are built from the
+        // ID alone, since the currency cannot be looked up until it has been saved.
+        val factionWithPermissions = plugin.factionPermissions.withCurrencyPermissions(faction, currencyId)
+        if (factionWithPermissions != null) {
+            factionService.save(factionWithPermissions).onFailure {
+                sender.sendMessage("${RED}Failed to save faction, so the currency was not created.")
+                plugin.logger.log(SEVERE, "Failed to save faction: ${it.reason.message}", it.reason.cause)
+                return
+            }
+        }
+        // create() checks the name again and saves under one lock, so two creations of the same name
+        // at once cannot both succeed.
+        currencyService.create(Currency(
+            id = currencyId,
+            name = currencyName,
+            factionId = faction.id,
+            item = item
+        )).onFailure {
+            if (it.reason.type == CONFLICT) {
+                sender.sendMessage("${RED}There is already a currency with that name.")
+            } else {
+                sender.sendMessage("${RED}Failed to save currency.")
+                plugin.logger.log(SEVERE, "Failed to save currency: ${it.reason.message}", it.reason.cause)
+            }
+            return
+        }
+        sender.sendMessage("${GREEN}Currency created.")
     }
 
     override fun onTabComplete(

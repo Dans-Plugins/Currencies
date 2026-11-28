@@ -12,6 +12,7 @@ import dev.forkhandles.result4k.Success
 import io.mockk.mockk
 import org.bukkit.inventory.ItemStack
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -169,5 +170,54 @@ class CurrencyServiceTest {
         assertEquals("Service error: database unavailable", failure.message)
         assertSame(exception, failure.cause)
         assertNull(service.getCurrency(copper.id))
+    }
+
+    @Test
+    fun `a name shared by two currencies is still taken, and both are found by it`() {
+        val goldCoin = gold.copy(id = CurrencyId("gold-2"), name = "GOLD")
+        val service = CurrencyService(plugin, FakeCurrencyRepository(gold, goldCoin, silver))
+
+        assertTrue(service.isNameTaken("gold"))
+        assertTrue(service.isNameTaken("Silver"))
+        assertFalse(service.isNameTaken("Copper"))
+        assertEquals(setOf(gold, goldCoin), service.getCurrenciesByName("Gold").toSet())
+        assertEquals(setOf("gold"), service.duplicateNames())
+    }
+
+    @Test
+    fun `create saves a currency whose name is free`() {
+        val repo = FakeCurrencyRepository(gold)
+        val service = CurrencyService(plugin, repo)
+
+        val result = service.create(copper)
+
+        assertEquals(copper.copy(version = 1), (result as Success).value)
+        assertEquals(copper.copy(version = 1), service.getCurrency(copper.id))
+    }
+
+    @Test
+    fun `create refuses a name already taken, ignoring case, and saves nothing`() {
+        val repo = FakeCurrencyRepository(gold, silver)
+        val service = CurrencyService(plugin, repo)
+        val duplicate = copper.copy(name = "gOLD")
+
+        val result = service.create(duplicate)
+
+        assertEquals(CONFLICT, (result as Failure).reason.type)
+        assertNull(service.getCurrency(duplicate.id))
+        assertNull(repo.stored[duplicate.id])
+        // A retired currency's name stays reserved too.
+        assertTrue(service.create(copper.copy(name = "silver")) is Failure)
+    }
+
+    @Test
+    fun `two creations of one name at once save only one currency`() {
+        val service = CurrencyService(plugin, FakeCurrencyRepository())
+        val attempts = (1..8).map { CurrencyId("doubloon-$it") }
+        val threads = attempts.map { id -> Thread { service.create(gold.copy(id = id, name = "Doubloon")) } }
+        threads.forEach(Thread::start)
+        threads.forEach(Thread::join)
+
+        assertEquals(1, service.getCurrenciesByName("Doubloon").size)
     }
 }
