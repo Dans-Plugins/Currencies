@@ -438,6 +438,50 @@ class CurrencyMintCommandTest {
         verify(exactly = 0) { inventory.addItem(*anyVararg()) }
     }
 
+    /**
+     * On Medieval Factions 11.2.0 the player's power was changed through a `copy` signature that
+     * no longer exists, so the save threw after the item cost had been taken. Anything thrown
+     * while the mint is recorded now counts as a failed mint, and the items are handed back.
+     */
+    @Test
+    fun `the item cost is handed back and the player told when recording the mint throws`() {
+        config(powerCostEnabled = true, powerCost = 1.0, itemCostEnabled = true)
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        every { inventory.containsAtLeast(any(), 4) } returns true
+        every { inventory.removeItem(*anyVararg()) } returns hashMapOf()
+        every { playerService.save(any()) } throws NoSuchMethodError("MfPlayer.copy")
+        assertEquals(
+            listOf("${RED}Something went wrong, so nothing was minted. Please tell a server administrator."),
+            messagesSentBy(player(), "Gold", "4")
+        )
+        assertEquals(listOf(Material.GOLD_INGOT to 4), itemsGiven().map { it.type to it.amount })
+        verify(exactly = 0) { currencyService.save(any()) }
+    }
+
+    @Test
+    fun `an error before anything is taken is reported to the player`() {
+        config()
+        every { currencyService.getCurrency(any<CurrencyId>()) } throws IllegalStateException("cache unavailable")
+        assertEquals(
+            listOf("${RED}Something went wrong, so nothing was minted. Please tell a server administrator."),
+            messagesSentBy(player(), "Gold", "4")
+        )
+        verify(exactly = 0) { inventory.addItem(*anyVararg()) }
+    }
+
+    @Test
+    fun `a name shared by several currencies asks for the id instead`() {
+        config()
+        currencyLookupReturns(gold, gold.copy(id = CurrencyId("gold-2")))
+        every { currencyService.getCurrenciesByName("Gold") } returns listOf(gold, gold.copy(id = CurrencyId("gold-2")))
+        assertEquals(
+            listOf("${RED}More than one currency has that name. Use the currency's ID instead: ${gold.id.value}, gold-2"),
+            messagesSentBy(player(), "Gold", "4")
+        )
+        verify(exactly = 0) { currencyService.save(any()) }
+    }
+
     /** #296: with an item cost, the items are taken up front and handed back instead of coins. */
     @Test
     fun `the item cost is handed back and no coins are given when the currency cannot be saved`() {

@@ -7,7 +7,14 @@ import com.dansplugins.factionsystem.faction.MfFaction
 import com.dansplugins.factionsystem.faction.MfFactionId
 import com.dansplugins.factionsystem.faction.role.MfFactionRole
 import com.dansplugins.factionsystem.failure.ServiceFailure
+import com.dansplugins.factionsystem.failure.ServiceFailureType.CONFLICT
 import com.dansplugins.factionsystem.failure.ServiceFailureType.GENERAL
+import com.dansplugins.currencies.permission.CurrenciesFactionPermissions
+import com.dansplugins.factionsystem.faction.permission.MfFactionPermission
+import com.dansplugins.factionsystem.faction.permission.MfFactionPermissionType
+import com.dansplugins.factionsystem.faction.role.MfFactionRoleId
+import com.dansplugins.factionsystem.faction.role.MfFactionRoles
+import io.mockk.spyk
 import com.dansplugins.factionsystem.player.MfPlayerId
 import dev.forkhandles.result4k.Failure
 import dev.forkhandles.result4k.Success
@@ -71,7 +78,7 @@ class CurrencyCreateCommandTest {
             secondArg<Runnable>().run()
             mockk(relaxed = true)
         }
-        every { currencyService.save(any()) } answers { Success(firstArg()) }
+        every { currencyService.create(any()) } answers { Success(firstArg()) }
         every { factionService.save(any()) } answers { Success(firstArg()) }
     }
 
@@ -117,12 +124,13 @@ class CurrencyCreateCommandTest {
     }
 
     private fun currencyNameTaken(vararg currencies: Currency) {
+        every { currencyService.isNameTaken(any()) } answers { currencies.any { it.name.equals(firstArg<String>(), ignoreCase = true) } }
         every { currencyService.getCurrency(any<String>()) } answers { currencies.singleOrNull { it.name.equals(firstArg<String>(), ignoreCase = true) } }
     }
 
     private fun savedCurrency(): Currency {
         val saved = slot<Currency>()
-        verify { currencyService.save(capture(saved)) }
+        verify { currencyService.create(capture(saved)) }
         return saved.captured
     }
 
@@ -132,7 +140,7 @@ class CurrencyCreateCommandTest {
             listOf("${RED}You do not have permission to create currencies."),
             messagesSentBy(player(permitted = false), "Gold")
         )
-        verify(exactly = 0) { currencyService.save(any()) }
+        verify(exactly = 0) { currencyService.create(any()) }
     }
 
     @Test
@@ -164,7 +172,7 @@ class CurrencyCreateCommandTest {
             listOf("${RED}You must hold the item you wish to use for this currency."),
             messagesSentBy(player(item = heldItem(heldAmount = 0)), "Gold")
         )
-        verify(exactly = 0) { currencyService.save(any()) }
+        verify(exactly = 0) { currencyService.create(any()) }
     }
 
     /**
@@ -187,7 +195,7 @@ class CurrencyCreateCommandTest {
             choices.map { it.clickEvent.value }
         )
         verify(exactly = 0) { scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
-        verify(exactly = 0) { currencyService.save(any()) }
+        verify(exactly = 0) { currencyService.create(any()) }
     }
 
     @Test
@@ -196,7 +204,7 @@ class CurrencyCreateCommandTest {
             listOf("${RED}The item's display name does not match the specified currency name. Would you like to update it to match?"),
             messagesSentBy(player(item = heldItem(displayName = null)), "Gold")
         )
-        verify(exactly = 0) { currencyService.save(any()) }
+        verify(exactly = 0) { currencyService.create(any()) }
     }
 
     @Test
@@ -293,7 +301,7 @@ class CurrencyCreateCommandTest {
             listOf("${RED}You must be in a faction to create a currency."),
             messagesSentBy(player(), "Gold", "--no-rename")
         )
-        verify(exactly = 0) { currencyService.save(any()) }
+        verify(exactly = 0) { currencyService.create(any()) }
     }
 
     @Test
@@ -304,7 +312,7 @@ class CurrencyCreateCommandTest {
             listOf("${RED}Your role in this faction does not give you permission to create currencies."),
             messagesSentBy(player(), "Gold", "--no-rename")
         )
-        verify(exactly = 0) { currencyService.save(any()) }
+        verify(exactly = 0) { currencyService.create(any()) }
     }
 
     @Test
@@ -315,7 +323,7 @@ class CurrencyCreateCommandTest {
             listOf("${RED}Your role in this faction does not give you permission to create currencies."),
             messagesSentBy(player(), "Gold", "--no-rename")
         )
-        verify(exactly = 0) { currencyService.save(any()) }
+        verify(exactly = 0) { currencyService.create(any()) }
     }
 
     @Test
@@ -326,7 +334,7 @@ class CurrencyCreateCommandTest {
             listOf("${RED}There is already a currency with that name."),
             messagesSentBy(player(), "gold", "--no-rename")
         )
-        verify(exactly = 0) { currencyService.save(any()) }
+        verify(exactly = 0) { currencyService.create(any()) }
         verify(exactly = 0) { factionService.save(any()) }
     }
 
@@ -348,22 +356,114 @@ class CurrencyCreateCommandTest {
         playerFaction()
         every { factionService.save(any()) } returns Failure(ServiceFailure(GENERAL, "database unavailable", Exception("database unavailable")))
         assertEquals(
-            listOf("${RED}Failed to save faction."),
+            listOf("${RED}Failed to save faction, so the currency was not created."),
             messagesSentBy(player(), "Gold", "--no-rename")
         )
-        verify(exactly = 0) { currencyService.save(any()) }
+        verify(exactly = 0) { currencyService.create(any()) }
     }
 
     @Test
     fun `a failure to save the currency is reported after the faction was saved`() {
         currencyNameTaken()
         playerFaction()
-        every { currencyService.save(any()) } returns Failure(ServiceFailure(GENERAL, "database unavailable", Exception("database unavailable")))
+        every { currencyService.create(any()) } returns Failure(ServiceFailure(GENERAL, "database unavailable", Exception("database unavailable")))
         assertEquals(
             listOf("${RED}Failed to save currency."),
             messagesSentBy(player(), "Gold", "--no-rename")
         )
         verify(exactly = 1) { factionService.save(any()) }
+    }
+
+    /**
+     * Real permission wiring: Medieval Factions' parse goes through the registered permission types,
+     * whose per-currency types look the currency up in the currency service, and setRolePermission
+     * is parse(...)!!, as in Medieval Factions itself. The currency being created is not in the
+     * service yet, so every per-currency name parses to null.
+     */
+    private fun realPermissions(): CurrenciesFactionPermissions {
+        val mfPermissions = plugin.medievalFactions.factionPermissions
+        val types = mutableListOf<MfFactionPermissionType>()
+        val createCurrency = MfFactionPermission("CREATE_CURRENCY", "Create currency", false)
+        every { mfPermissions.wrapSimplePermission("CREATE_CURRENCY", "Create currency", false) } returns object : MfFactionPermissionType() {
+            override fun parse(name: String) = if (name == createCurrency.name) createCurrency else null
+            override fun permissionsFor(factionId: MfFactionId, roleIds: List<MfFactionRoleId>) = listOf(createCurrency)
+        }
+        every { mfPermissions.addPermissionType(any()) } answers { types += firstArg<MfFactionPermissionType>() }
+        every { mfPermissions.parse(any()) } answers { types.firstNotNullOfOrNull { it.parse(firstArg()) } }
+        every { mfPermissions.setRolePermission(any()) } answers { mfPermissions.parse("SET_ROLE_PERMISSION(${firstArg<MfFactionPermission>().name})")!! }
+        every { currencyService.getCurrency(any<CurrencyId>()) } returns null
+        every { currencyService.getCurrencies(any<MfFactionId>()) } returns emptyList()
+        val permissions = CurrenciesFactionPermissions(plugin)
+        every { plugin.factionPermissions } returns permissions
+        return permissions
+    }
+
+    /** A real faction whose one role may create currencies, and which the player holds. */
+    private fun realFaction(): MfFaction {
+        val role = MfFactionRole(plugin = plugin.medievalFactions, name = "Owner", permissionsByName = mapOf("CREATE_CURRENCY" to true))
+        val faction = spyk(MfFaction(
+            plugin = plugin.medievalFactions,
+            name = "Faction",
+            roles = MfFactionRoles(defaultRoleId = role.id, roles = listOf(role))
+        )) {
+            every { getRole(any<MfPlayerId>()) } returns role
+        }
+        every { factionService.getFaction(any<MfPlayerId>()) } returns faction
+        return faction
+    }
+
+    /**
+     * The player report behind this fix: from 3.5.0, `/currency create` built the faction's
+     * per-currency permissions through Medieval Factions' parse before the currency was saved, so
+     * parse found no currency, returned null, and `!!` threw a NullPointerException every time.
+     */
+    @Test
+    fun `a currency is created although its permissions cannot be parsed before it is saved`() {
+        currencyNameTaken()
+        realPermissions()
+        realFaction()
+        assertEquals(listOf("${GREEN}Currency created."), messagesSentBy(player(), "Doubloon", "--no-rename"))
+        val id = savedCurrency().id.value
+        val savedFaction = slot<MfFaction>()
+        verify { factionService.save(capture(savedFaction)) }
+        val names = listOf("RETIRE_CURRENCY($id)", "CHANGE_CURRENCY_NAME($id)", "CHANGE_CURRENCY_DESCRIPTION($id)", "MINT_CURRENCY($id)")
+            .let { it + it.map { name -> "SET_ROLE_PERMISSION($name)" } }
+        assertEquals(names.associateWith { false }, savedFaction.captured.defaultPermissionsByName)
+        assertEquals(names.associateWith { true } + ("CREATE_CURRENCY" to true), savedFaction.captured.roles.single().permissionsByName)
+    }
+
+    @Test
+    fun `an unexpected error is reported to the player and nothing is saved`() {
+        currencyNameTaken()
+        playerFaction()
+        every { currencyService.getCurrency(any<CurrencyId>()) } returns null
+        every { plugin.factionPermissions.withCurrencyPermissions(any(), any()) } throws NoSuchMethodError("MfFaction.copy")
+        assertEquals(
+            listOf("${RED}Something went wrong, so the currency was not created. Please tell a server administrator."),
+            messagesSentBy(player(), "Gold", "--no-rename")
+        )
+        verify(exactly = 0) { currencyService.create(any()) }
+        verify(exactly = 0) { factionService.save(any()) }
+    }
+
+    @Test
+    fun `a name taken between the check and the save is refused as taken`() {
+        currencyNameTaken()
+        playerFaction()
+        every { currencyService.create(any()) } returns Failure(ServiceFailure(CONFLICT, "taken", IllegalStateException("taken")))
+        assertEquals(
+            listOf("${RED}There is already a currency with that name."),
+            messagesSentBy(player(), "Gold", "--no-rename")
+        )
+    }
+
+    @Test
+    fun `a name made only of flags is refused with the usage message`() {
+        assertEquals(
+            listOf("${RED}Usage: /currency create [currency name] (--rename|--no-rename)"),
+            messagesSentBy(player(), "--rename")
+        )
+        verify(exactly = 0) { scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
     }
 
     @Test
