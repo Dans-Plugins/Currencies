@@ -68,6 +68,31 @@ To stop the local Spigot server when you're done testing:
 
     ./down.sh
 
+### Live smoke test
+
+Unit tests mock Medieval Factions, so they cannot catch a command that breaks only against the real
+plugin. `scripts/smoke/run.sh` boots a throwaway Paper server (1.21.11 by default) with Medieval
+Factions (11.2.0 by default) and the Currencies jar, has four bot players (mineflayer, offline mode)
+and the console run every `/currency` subcommand and `/coinpurse`, restarts the server twice to check
+that currencies, balances, descriptions and retirement persist, and records every exception the
+server logs against the step that caused it.
+
+    scripts/smoke/run.sh                 # builds the shadow jar, then tests it
+    scripts/smoke/run.sh --jar path.jar  # tests a given jar, e.g. another branch's build
+
+Needs Java 21+, Node.js 18+ and network access for the first run (Paper, Medieval Factions and
+mineflayer are downloaded and cached under `~/.cache/currencies-smoke` and `scripts/smoke/node_modules`).
+The server listens on 127.0.0.1:25631 with RCON on 25632 (`SMOKE_PORT`, `SMOKE_RCON_PORT`); other
+versions are set with `MC_VERSION` and `MF_VERSION`. A run takes ten to fifteen minutes.
+
+The report is written to `build/smoke/report.md` and the exit status is non-zero when any check
+fails or any exception is logged (rows marked `KNOWN` are recorded but do not fail the run). If
+`/currency create` itself fails, the currencies the later checks need are created with an older
+release (`SEED_VERSION`, default 3.4.0, which saves the currency before the faction) and the jar under
+test is swapped back in, so the rest of the commands are still exercised; `--seed never` turns that
+off. `SMOKE_POWER_COST=false` turns `currencies.powerCostEnabled` off for every boot, which lets the
+coin, coinpurse and balance checks run when the power deduction in `/currency mint` is broken.
+
 ## Questions
 
 Ask in the [Discord server](https://discord.gg/xXtuAQ2).
