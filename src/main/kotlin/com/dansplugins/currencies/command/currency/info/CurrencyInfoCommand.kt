@@ -1,6 +1,9 @@
 package com.dansplugins.currencies.command.currency.info
 
 import com.dansplugins.currencies.Currencies
+import com.dansplugins.currencies.command.CurrencyLookup
+import com.dansplugins.currencies.command.lookUpCurrency
+import com.dansplugins.currencies.command.runCommandTaskAsync
 import com.dansplugins.currencies.command.unquoteSafely
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
@@ -31,16 +34,20 @@ class CurrencyInfoCommand(private val plugin: Currencies) : CommandExecutor, Tab
         }
         val unquotedArgs = args.unquoteSafely()
         val showAmountMinted = plugin.config.getBoolean("currencies.showAmountMinted")
-        plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
+        plugin.runCommandTaskAsync(sender, "showing the currency's information") {
             val playerId = if (sender is Player) MfPlayerId.fromBukkitPlayer(sender) else null
             val factionService = plugin.medievalFactions.services.factionService
             val playerFaction = playerId?.let { factionService.getFaction(it) }
             val playerRole = playerFaction?.getRole(playerId)
             val currencyService = plugin.services.currencyService
-            val currency = currencyService.getCurrency(CurrencyId(unquotedArgs[0])) ?: currencyService.getCurrency(unquotedArgs.joinToString(" "))
-            if (currency == null) {
-                sender.sendMessage("${BukkitChatColor.RED}There is no currency by that name.")
-                return@Runnable
+            val lookup = currencyService.getCurrency(CurrencyId(unquotedArgs[0]))?.let { CurrencyLookup.Found(it) }
+                ?: currencyService.lookUpCurrency(unquotedArgs.joinToString(" "))
+            val currency = when (lookup) {
+                is CurrencyLookup.Found -> lookup.currency
+                is CurrencyLookup.Failure -> {
+                    sender.sendMessage(lookup.message)
+                    return@runCommandTaskAsync
+                }
             }
             sender.sendMessage("${BukkitChatColor.AQUA}=== ${currency.name} ===")
             if (playerFaction?.id == currency.factionId
@@ -91,7 +98,7 @@ class CurrencyInfoCommand(private val plugin: Currencies) : CommandExecutor, Tab
             if (showAmountMinted) {
                 sender.sendMessage("${BukkitChatColor.GRAY}Minted: ${currency.amount}")
             }
-        })
+        }
         return true
     }
 

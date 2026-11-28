@@ -1,6 +1,8 @@
 package com.dansplugins.currencies.command.currency.list
 
 import com.dansplugins.currencies.Currencies
+import com.dansplugins.currencies.command.runCommandTaskAsync
+import com.dansplugins.currencies.command.unquoteSafely
 import com.dansplugins.currencies.currency.CurrencyStatus.ACTIVE
 import com.dansplugins.currencies.currency.CurrencyStatus.RETIRED
 import com.dansplugins.factionsystem.faction.MfFaction
@@ -20,12 +22,14 @@ import net.md_5.bungee.api.ChatColor as SpigotChatColor
 import org.bukkit.ChatColor as BukkitChatColor
 
 class CurrencyListCommand(private val plugin: Currencies) : CommandExecutor, TabCompleter {
-    override fun onCommand(sender: CommandSender, command: Command, label: String, args: Array<out String>): Boolean {
+    override fun onCommand(sender: CommandSender, command: Command, label: String, rawArgs: Array<out String>): Boolean {
         if (!sender.hasPermission("currencies.list")) {
             sender.sendMessage("${BukkitChatColor.RED}You do not have permission to view the currency list.")
             return true
         }
-        plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
+        // A quoted multi-word faction name is joined, and empty arguments from doubled spaces dropped.
+        val args = rawArgs.unquoteSafely().filter { it.isNotEmpty() }
+        plugin.runCommandTaskAsync(sender, "listing currencies") {
             val lastArgOffset = if (args.lastOrNull()?.toIntOrNull() != null) 1 else 0
             val factionService = plugin.medievalFactions.services.factionService
             val faction = if (args.isNotEmpty()) {
@@ -50,7 +54,7 @@ class CurrencyListCommand(private val plugin: Currencies) : CommandExecutor, Tab
             }
             if (currencies == null) {
                 sender.sendMessage("${BukkitChatColor.RED}Invalid filter, you must specify 'all', 'retired' or a faction name.")
-                return@Runnable
+                return@runCommandTaskAsync
             }
             val pageNumber = args.lastOrNull()?.toIntOrNull()?.minus(1) ?: 0
             val view = PaginatedView(
@@ -81,14 +85,14 @@ class CurrencyListCommand(private val plugin: Currencies) : CommandExecutor, Tab
             }
             if (view.pages.isEmpty()) {
                 sender.sendMessage("${BukkitChatColor.RED}There are currently no currencies.")
-                return@Runnable
+                return@runCommandTaskAsync
             }
             if (pageNumber !in view.pages.indices) {
                 sender.sendMessage("${BukkitChatColor.RED}Invalid page number.")
-                return@Runnable
+                return@runCommandTaskAsync
             }
             view.sendPage(sender, pageNumber)
-        })
+        }
         return true
     }
 

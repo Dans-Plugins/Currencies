@@ -3,6 +3,7 @@ package com.dansplugins.currencies.listener
 import com.dansplugins.currencies.Currencies
 import com.dansplugins.currencies.balance.Balance
 import com.dansplugins.currencies.coinpurse.CoinpurseInventoryHolder
+import com.dansplugins.currencies.coinpurse.CoinpurseSaves
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
 import com.dansplugins.factionsystem.faction.MfFactionId
@@ -24,9 +25,12 @@ import org.bukkit.inventory.Inventory
 import org.bukkit.inventory.InventoryHolder
 import org.bukkit.inventory.ItemStack
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.util.UUID
+import java.util.logging.Level.SEVERE
 
 class InventoryCloseListenerTest {
 
@@ -53,6 +57,7 @@ class InventoryCloseListenerTest {
     }
 
     private val savedBalances = mutableListOf<Balance>()
+    private val coinpurseSaves = CoinpurseSaves()
 
     /**
      * Balances are saved on the scheduler's async thread and leftover items are dropped back on the
@@ -61,6 +66,8 @@ class InventoryCloseListenerTest {
      */
     @BeforeEach
     fun runScheduledTasksInline() {
+        every { plugin.isEnabled } returns true
+        every { plugin.coinpurseSaves } returns coinpurseSaves
         every { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) } answers {
             secondArg<Runnable>().run()
             mockk(relaxed = true)
@@ -77,6 +84,7 @@ class InventoryCloseListenerTest {
     private fun coin(currencyItem: ItemStack, amount: Int) = mockk<ItemStack>(relaxed = true) {
         every { this@mockk.amount } returns amount
         every { currencyItem.isSimilar(this@mockk) } returns true
+        every { clone() } returns this@mockk
     }
 
     private fun close(holder: InventoryHolder?, contents: List<ItemStack?>, closer: HumanEntity = player) {
@@ -141,6 +149,7 @@ class InventoryCloseListenerTest {
     fun `items that are not a currency are dropped at the player's location`() {
         val dirt = mockk<ItemStack>(relaxed = true) {
             every { amount } returns 16
+            every { clone() } returns this
         }
         close(coinpurse(), listOf(coin(goldItem, 2), dirt))
         verify(exactly = 1) { world.dropItem(location, dirt) }
@@ -162,5 +171,75 @@ class InventoryCloseListenerTest {
         close(coinpurse(), listOf(coin(goldItem, 1), coin(silverItem, 2)))
         assertEquals(listOf("${RED}Failed to save balance for Gold: database unavailable"), messages)
         verify(exactly = 1) { balanceService.save(Balance(playerId, silver.id, balance = 2)) }
+    }
+
+    @Test
+    fun `the player is marked as saving until the balances are saved`() {
+        var savingDuringSave = false
+        every { balanceService.save(any()) } answers {
+            savingDuringSave = coinpurseSaves.isSaving(playerUuid)
+            Success(firstArg())
+        }
+        var savingAfterClose = false
+        every { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) } answers {
+            savingAfterClose = coinpurseSaves.isSaving(playerUuid)
+            secondArg<Runnable>().run()
+            mockk(relaxed = true)
+        }
+        close(coinpurse(), listOf(coin(goldItem, 1)))
+        assertTrue(savingAfterClose, "the save was not marked as pending when the coinpurse closed")
+        assertTrue(savingDuringSave, "the save was not marked as pending while balances were saved")
+        assertFalse(coinpurseSaves.isSaving(playerUuid))
+    }
+
+    /** An exception used to escape the task as a bare stack trace, and stopped every later currency being saved. */
+    @Test
+    fun `an exception for one currency is reported and logged and the others are still saved`() {
+        val error = IllegalStateException("database unavailable")
+        every { balanceService.getBalance(playerId, gold.id) } throws error
+        val messages = mutableListOf<String>()
+        every { player.sendMessage(capture(messages)) } returns Unit
+        close(coinpurse(), listOf(coin(goldItem, 1), coin(silverItem, 2)))
+        assertEquals(listOf("${RED}Failed to save balance for Gold: database unavailable"), messages)
+        verify { plugin.logger.log(SEVERE, any<String>(), error) }
+        verify(exactly = 1) { balanceService.save(Balance(playerId, silver.id, balance = 2)) }
+        assertFalse(coinpurseSaves.isSaving(playerUuid))
+    }
+
+    @Test
+    fun `an exception before any balance is saved is reported and the pending save is cleared`() {
+        val error = IllegalStateException("cache unavailable")
+        every { currencyService.currencies } throws error
+        val messages = mutableListOf<String>()
+        every { player.sendMessage(capture(messages)) } returns Unit
+        close(coinpurse(), listOf(coin(goldItem, 1)))
+        assertEquals(listOf("${RED}Failed to save your coinpurse. The error has been logged for the server staff."), messages)
+        verify { plugin.logger.log(SEVERE, any<String>(), error) }
+        assertFalse(coinpurseSaves.isSaving(playerUuid))
+    }
+
+    /** While the plugin disables (when open coinpurses are closed) no task can be scheduled, so the save happens in place. */
+    @Test
+    fun `a coinpurse closed while the plugin is disabling is saved without scheduling a task`() {
+        every { plugin.isEnabled } returns false
+        val dirt = mockk<ItemStack>(relaxed = true) {
+            every { amount } returns 1
+            every { clone() } returns this
+        }
+        close(coinpurse(), listOf(coin(goldItem, 7), dirt))
+        verify(exactly = 0) { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
+        verify(exactly = 0) { plugin.server.scheduler.runTask(plugin, any<Runnable>()) }
+        verify(exactly = 1) { world.dropItem(location, dirt) }
+        assertEquals(Balance(playerId, gold.id, balance = 7), savedBalances.first())
+    }
+
+    @Test
+    fun `the saved contents are copies taken when the coinpurse closed`() {
+        val live = mockk<ItemStack>(relaxed = true)
+        val copy = coin(goldItem, 9)
+        every { live.clone() } returns copy
+        close(coinpurse(), listOf(live))
+        verify { live.clone() }
+        assertEquals(Balance(playerId, gold.id, balance = 9), savedBalances.first())
     }
 }

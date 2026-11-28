@@ -11,12 +11,17 @@ import preponderous.ponder.command.unquote
  * This falls back to the arguments as given instead. It also guarantees a non-empty array never
  * unquotes to nothing, since the callers that check `args.isEmpty()` *before* unquoting index
  * `[0]` straight afterwards.
+ *
+ * Bukkit splits a command on every single space, so a doubled or trailing space arrives as an empty
+ * argument (`/currency rename Gold ` is `["Gold", ""]`). Empty arguments are dropped, so they can
+ * neither be taken as a value (renaming `Gold` to an empty name) nor break a multi-word name apart.
+ * A command made only of empty arguments still unquotes to them, keeping the guarantee above.
  */
 fun Array<out String>.unquoteSafely(): List<String> {
     val unquoted = try {
         unquote().toList()
     } catch (e: StringIndexOutOfBoundsException) {
-        return toList()
-    }
+        toList()
+    }.filter { it.isNotEmpty() }
     return if (unquoted.isEmpty() && isNotEmpty()) toList() else unquoted
 }

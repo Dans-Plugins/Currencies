@@ -1,6 +1,12 @@
 package com.dansplugins.currencies.command.currency.set.name
 
 import com.dansplugins.currencies.Currencies
+import com.dansplugins.currencies.command.LeadingCurrencyLookup
+import com.dansplugins.currencies.command.NO_SUCH_CURRENCY_MESSAGE
+import com.dansplugins.currencies.command.isFirstArgQuoted
+import com.dansplugins.currencies.command.lookUpLeadingCurrency
+import com.dansplugins.currencies.command.runCommandTaskAsync
+import com.dansplugins.currencies.command.runCommandTaskSync
 import com.dansplugins.currencies.command.unquoteSafely
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
@@ -41,7 +47,8 @@ class CurrencySetNameCommand(private val plugin: Currencies) : CommandExecutor, 
             val conversable = context.forWhom
             if (conversable !is Player) return END_OF_CONVERSATION
             if (input == null) return END_OF_CONVERSATION
-            setCurrencyName(conversable, context.getSessionData("currency") as String, input)
+            val currencyId = context.getSessionData("currency") as? String ?: return END_OF_CONVERSATION
+            setCurrencyName(conversable, CurrencyId(currencyId), input)
             return END_OF_CONVERSATION
         }
     }
@@ -60,48 +67,63 @@ class CurrencySetNameCommand(private val plugin: Currencies) : CommandExecutor, 
             sender.sendMessage("${RED}Usage: /currency set name [currency name] (new currency name)")
             return true
         }
-        if (unquotedArgs.size < 2) {
+        // The currency cache is in memory, so it is safe to read here on the main thread.
+        val currencyService = plugin.services.currencyService
+        val (currency, rest) = when (val lookup = currencyService.lookUpLeadingCurrency(unquotedArgs, isFirstArgQuoted(args, unquotedArgs))) {
+            is LeadingCurrencyLookup.Found -> lookup.currency to lookup.rest
+            is LeadingCurrencyLookup.Failed -> {
+                sender.sendMessage(lookup.lookup.message)
+                return true
+            }
+        }
+        if (rest.isEmpty()) {
             val conversation = conversationFactory.buildConversation(sender)
-            conversation.context.setSessionData("currency", unquotedArgs[0])
+            conversation.context.setSessionData("currency", currency.id.value)
             conversation.begin()
             return true
         }
-        setCurrencyName(sender, unquotedArgs[0], unquotedArgs.drop(1).joinToString(" "))
+        setCurrencyName(sender, currency.id, rest.joinToString(" "))
         return true
     }
 
-    private fun setCurrencyName(player: Player, oldName: String, newName: String) {
+    private fun setCurrencyName(player: Player, currencyId: CurrencyId, input: String) {
+        val newName = input.trim()
+        if (newName.isEmpty()) {
+            player.sendMessage("${RED}The new name of a currency cannot be blank.")
+            return
+        }
         val hasForcePermission = player.hasPermission("currencies.force.rename")
-        plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
+        plugin.runCommandTaskAsync(player, "renaming the currency") {
             val playerId = MfPlayerId.fromBukkitPlayer(player)
             val factionService = plugin.medievalFactions.services.factionService
             val playerFaction = factionService.getFaction(playerId)
             val currencyService = plugin.services.currencyService
-            val currency = currencyService.getCurrency(CurrencyId(oldName)) ?: currencyService.getCurrency(oldName)
+            val currency = currencyService.getCurrency(currencyId)
             if (currency == null) {
-                player.sendMessage("${RED}There is no currency by that name.")
-                return@Runnable
+                player.sendMessage("$RED$NO_SUCH_CURRENCY_MESSAGE")
+                return@runCommandTaskAsync
             }
-            val existingCurrency = currencyService.getCurrency(newName)
-            if (existingCurrency != null && existingCurrency.id != currency.id) {
+            // Every currency already holding the name counts, not just a single match: getCurrency(name)
+            // answers null when several do, which would have let yet another take it.
+            if (currencyService.currencies.any { it.id != currency.id && it.name.equals(newName, ignoreCase = true) }) {
                 player.sendMessage("${RED}There is already a currency with that name.")
-                return@Runnable
+                return@runCommandTaskAsync
             }
             val role = playerFaction?.getRole(playerId)
             if (!hasForcePermission && (playerFaction?.id != currency.factionId || role == null || !role.hasPermission(playerFaction, plugin.factionPermissions.changeCurrencyName(currency.id)))) {
                 player.sendMessage("${RED}Your role in this faction does not give you permission to change the name of this currency.")
-                return@Runnable
+                return@runCommandTaskAsync
             }
             val updatedCurrency = currencyService.save(currency.copy(name = newName)).onFailure {
                 player.sendMessage("${RED}Failed to save currency.")
                 plugin.logger.log(Level.SEVERE, "Failed to save currency: ${it.reason.message}", it.reason.cause)
-                return@Runnable
+                return@runCommandTaskAsync
             }
             player.sendMessage("${GREEN}Currency name changed from ${currency.name} to ${updatedCurrency.name}.")
-            plugin.server.scheduler.runTask(plugin, Runnable {
-                player.performCommand("currency info ${currency.id.value}")
-            })
-        })
+            plugin.runCommandTaskSync(player, "showing the renamed currency") {
+                if (player.isOnline) player.performCommand("currency info ${currency.id.value}")
+            }
+        }
     }
 
     override fun onTabComplete(

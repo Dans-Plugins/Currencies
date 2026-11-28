@@ -192,4 +192,22 @@ class CurrencyListCommandTest {
             listCommand.onTabComplete(mockk(relaxed = true), bukkitCommand, "list", arrayOf("all", "2"))
         )
     }
+
+    @Test
+    fun `a quoted multi-word faction name is resolved`() {
+        val sender = player()
+        assertEquals(emptyList<String>(), messagesSentBy(sender, "\"The", "Realm\"", "1"))
+        assertEquals(listOf("gold", "shiny-gold", "silver"), currencyIdsListedTo(sender))
+    }
+
+    @Test
+    fun `an unexpected error is reported in red and logged instead of escaping the task`() {
+        val error = IllegalStateException("faction service unavailable")
+        every { factionService.getFaction(any<MfFactionId>()) } throws error
+        assertEquals(
+            listOf("${RED}Something went wrong while listing currencies. The error has been logged for the server staff."),
+            messagesSentBy(player(), "guild")
+        )
+        verify { plugin.logger.log(java.util.logging.Level.SEVERE, any<String>(), error) }
+    }
 }

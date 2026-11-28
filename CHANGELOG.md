@@ -15,6 +15,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 - At startup, an active currency whose faction holds none of its permissions (which a failed `/currency create` from before 3.5.0 could leave behind) has them set up as `/currency create` would have: denied by default and granted to every role that may create currencies. Only missing permissions are added; no currency, balance or existing permission is changed. Currency names held by more than one currency are logged as a warning and left unchanged.
+### Fixed (command and listener hardening)
+- `/currency set name` (and `/currency rename`) and `/currency set description` now accept an unquoted multi-word currency name, as `info`, `mint` and `retire` do. Only the first word used to be looked up, so with both `Gold` and `Gold Coin`, `/currency rename Gold Coin Silver Coin` renamed `Gold` to `Coin Silver Coin`. When the leading words could name more than one currency, nothing is changed and the candidates are listed with their ids; a quoted name or an id picks one (#304)
+- A currency name shared by several currencies (differing only in case) is now reported as ambiguous by `info`, `retire`, `set name` and `set description`, listing the ids, instead of "There is no currency by that name". The rename clash check also counts every currency already holding the new name, so a name held by two currencies could not be given to a third
+- A doubled or trailing space no longer reaches a command as an empty argument. `/currency rename Gold ` (trailing space) used to rename `Gold` to an empty name; it now opens the name prompt. A blank name typed at the prompt is refused
+- An unexpected error in `balance`, `info`, `list`, `retire`, `set name`, `set description` or `/coinpurse` is now reported to the player in red and logged as SEVERE with its cause. It used to escape the scheduler task as a bare stack trace, leaving the player with no reply
+- The coinpurse no longer opens while another is open, or while the one just closed is still being saved. Opening it in that window filled it from the old balance, so coins just taken out were handed out a second time
+- Coinpurses still open when the plugin is disabled are now closed and saved first, before the database connection is closed
+- Closing the coinpurse now saves every other currency when one currency's balance fails to load or save, and always clears its pending save. Its contents are copied on the main thread before the async save
+- A currency item whose maximum stack size is below 1 no longer hangs the server in an endless loop when the coinpurse opens
+- `/currency list` now accepts a quoted multi-word faction name
+- The rename and description prompts now keep the currency's id rather than the typed name, and the follow-up `/currency info` is skipped for a player who has left
 
 ## [3.11.0] – 2026-11-20
 
