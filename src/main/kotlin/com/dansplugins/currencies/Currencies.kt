@@ -13,6 +13,7 @@ import com.dansplugins.currencies.listener.*
 import com.dansplugins.currencies.permission.CurrenciesFactionPermissions
 import com.dansplugins.currencies.permission.CurrencyPermissionRepair
 import com.dansplugins.currencies.permission.MfCopies
+import com.dansplugins.currencies.persistence.WritesInFlight
 import com.dansplugins.currencies.service.Services
 import com.dansplugins.currencies.trace.TraceClient
 import com.dansplugins.currencies.trace.TraceReportingCommand
@@ -46,6 +47,9 @@ class Currencies : JavaPlugin() {
     /** Players whose closed coinpurse is still being saved; see [CoinpurseSaves]. */
     val coinpurseSaves = CoinpurseSaves()
 
+    /** `/currency mint` saves still running; waited for while disabling, see [awaitPendingWrites]. */
+    val mintsInFlight = WritesInFlight()
+
     // A no-op until the config has been read, so a command arriving before
     // onEnable() finishes has something safe to report to.
     private var trace: TraceClient = TraceClient.disabled()
@@ -78,6 +82,37 @@ class Currencies : JavaPlugin() {
             return
         }
 
+        val dataSource = try {
+            openDataSource()
+        } catch (e: Throwable) {
+            // Hikari fails fast: an unreachable database, wrong credentials or a malformed URL
+            // throws here. Said plainly, rather than left to Bukkit's generic "Error occurred
+            // while enabling" with nothing about what to fix.
+            logger.log(
+                SEVERE,
+                "Currencies could not connect to its database (database.url in config.yml), so it has been disabled. " +
+                    "No currency or balance data was changed. Cause: ${e.message}",
+                e
+            )
+            isEnabled = false
+            return
+        }
+        this.dataSource = dataSource
+        try {
+            initialize(dataSource)
+        } catch (e: Throwable) {
+            // Throwable, not Exception: a LinkageError from a Medieval Factions API change is an
+            // Error, and must be reported and cleaned up the same way.
+            // The database is shared with Medieval Factions. A pool left open past a failed
+            // enable is a connection nobody closes, which keeps that database from closing
+            // cleanly at shutdown — so the pool goes with the failure, before the plugin does.
+            logger.log(SEVERE, "Currencies could not be enabled, so it has been disabled: ${e.message}", e)
+            closeDataSource()
+            isEnabled = false
+        }
+    }
+
+    private fun openDataSource(): HikariDataSource {
         Class.forName("org.h2.Driver")
         val hikariConfig = HikariConfig()
         hikariConfig.jdbcUrl = hardenJdbcUrl(config.getString("database.url") ?: "")
@@ -89,18 +124,7 @@ class Currencies : JavaPlugin() {
         if (databasePassword != null) {
             hikariConfig.password = databasePassword
         }
-        val dataSource = HikariDataSource(hikariConfig)
-        this.dataSource = dataSource
-        try {
-            initialize(dataSource)
-        } catch (e: Exception) {
-            // The database is shared with Medieval Factions. A pool left open past a failed
-            // enable is a connection nobody closes, which keeps that database from closing
-            // cleanly at shutdown — so the pool goes with the failure, before the plugin does.
-            logger.log(SEVERE, "Currencies could not be enabled: ${e.message}", e)
-            closeDataSource()
-            isEnabled = false
-        }
+        return HikariDataSource(hikariConfig)
     }
 
     /**
@@ -127,16 +151,23 @@ class Currencies : JavaPlugin() {
     private fun initialize(dataSource: HikariDataSource) {
         val oldClassLoader = Thread.currentThread().contextClassLoader
         Thread.currentThread().contextClassLoader = classLoader
-        val flyway = Flyway.configure()
-            .dataSource(dataSource)
-            .locations("classpath:com/dansplugins/currencies/db/migration")
-            .table("currencies_schema_history")
-            .baselineOnMigrate(true)
-            .baselineVersion("0")
-            .validateOnMigrate(false)
-            .load()
-        flyway.migrate()
-        Thread.currentThread().contextClassLoader = oldClassLoader
+        try {
+            val flyway = Flyway.configure()
+                .dataSource(dataSource)
+                .locations("classpath:com/dansplugins/currencies/db/migration")
+                .table("currencies_schema_history")
+                .baselineOnMigrate(true)
+                .baselineVersion("0")
+                .validateOnMigrate(false)
+                .load()
+            flyway.migrate()
+        } catch (e: Exception) {
+            throw IllegalStateException("the database migration failed: ${e.message}", e)
+        } finally {
+            // Restored even when the migration fails: the server thread's context classloader
+            // would otherwise stay pointed at this plugin's after it is disabled.
+            Thread.currentThread().contextClassLoader = oldClassLoader
+        }
 
         System.setProperty("org.jooq.no-logo", "true")
         System.setProperty("org.jooq.no-tips", "true")
@@ -226,7 +257,23 @@ class Currencies : JavaPlugin() {
     override fun onDisable() {
         trace.close()
         closeOpenCoinpurses()
+        awaitPendingWrites()
         closeDataSource()
+    }
+
+    /**
+     * Waits (for a bounded time) for coinpurse and mint saves still running on async threads, so
+     * that the connection pool is not closed under them: a coinpurse save cut off there loses the
+     * coins it held, and a mint loses its minted total.
+     */
+    private fun awaitPendingWrites() {
+        if (dataSource == null) return
+        if (!coinpurseSaves.awaitIdle(PENDING_WRITE_TIMEOUT_MILLIS)) {
+            logger.severe("A coinpurse save was still running after ${PENDING_WRITE_TIMEOUT_MILLIS / 1000}s; closing the database anyway.")
+        }
+        if (!mintsInFlight.awaitIdle(PENDING_WRITE_TIMEOUT_MILLIS)) {
+            logger.severe("A /currency mint was still being saved after ${PENDING_WRITE_TIMEOUT_MILLIS / 1000}s; closing the database anyway.")
+        }
     }
 
     /**
@@ -263,6 +310,7 @@ class Currencies : JavaPlugin() {
     }
 
     companion object {
+        private const val PENDING_WRITE_TIMEOUT_MILLIS = 10_000L
         private const val H2_PREFIX = "jdbc:h2:"
         private const val CLOSE_ON_EXIT_SETTING = "DB_CLOSE_ON_EXIT"
         private val AUTO_SERVER_ON = Regex(";\\s*AUTO_SERVER\\s*=\\s*TRUE\\s*(;|$)", RegexOption.IGNORE_CASE)

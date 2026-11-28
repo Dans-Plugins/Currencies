@@ -11,6 +11,7 @@ import com.dansplugins.currencies.command.unquoteSafely
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
 import com.dansplugins.factionsystem.player.MfPlayerId
+import com.dansplugins.factionsystem.failure.ServiceFailureType.CONFLICT
 import dev.forkhandles.result4k.onFailure
 import org.bukkit.ChatColor.GREEN
 import org.bukkit.ChatColor.RED
@@ -114,7 +115,13 @@ class CurrencySetNameCommand(private val plugin: Currencies) : CommandExecutor, 
                 player.sendMessage("${RED}Your role in this faction does not give you permission to change the name of this currency.")
                 return@runCommandTaskAsync
             }
-            val updatedCurrency = currencyService.save(currency.copy(name = newName)).onFailure {
+            // Applied to the latest stored currency, so a mint saved meanwhile is neither refused nor
+            // undone by the rename; the name is checked again there under the creation lock.
+            val updatedCurrency = currencyService.rename(currency.id, newName).onFailure {
+                if (it.reason.type == CONFLICT) {
+                    player.sendMessage("${RED}There is already a currency with that name.")
+                    return@runCommandTaskAsync
+                }
                 player.sendMessage("${RED}Failed to save currency.")
                 plugin.logger.log(Level.SEVERE, "Failed to save currency: ${it.reason.message}", it.reason.cause)
                 return@runCommandTaskAsync

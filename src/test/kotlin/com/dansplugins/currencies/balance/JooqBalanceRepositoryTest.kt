@@ -3,6 +3,10 @@ package com.dansplugins.currencies.balance
 import com.dansplugins.currencies.currency.CurrencyId
 import com.dansplugins.factionsystem.failure.OptimisticLockingFailureException
 import com.dansplugins.factionsystem.player.MfPlayerId
+import org.jooq.ExecuteContext
+import org.jooq.impl.DefaultExecuteListener
+import org.jooq.impl.DefaultConfiguration
+import org.jooq.impl.DefaultExecuteListenerProvider
 import org.jooq.SQLDialect
 import org.jooq.conf.Settings
 import org.jooq.impl.DSL
@@ -13,9 +17,14 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import org.h2.jdbcx.JdbcConnectionPool
 import java.sql.Connection
 import java.sql.DriverManager
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Characterizes the jOOQ balance repository against an embedded, in-memory H2 database built from
@@ -23,13 +32,17 @@ import java.util.UUID
  * default `config.yml` uses. No network or external database is involved; each test gets a fresh
  * database.
  */
-class JooqBalanceRepositoryTest {
+open class JooqBalanceRepositoryTest {
+
+    /** The jOOQ dialect statements are rendered in; see [JooqBalanceRepositoryMySqlDialectTest]. */
+    protected open val dialect: SQLDialect = SQLDialect.H2
 
     private val alice = MfPlayerId("alice")
     private val bob = MfPlayerId("bob")
     private val gold = CurrencyId("gold")
     private val silver = CurrencyId("silver")
 
+    private lateinit var url: String
     private lateinit var connection: Connection
     private lateinit var repository: JooqBalanceRepository
 
@@ -37,9 +50,8 @@ class JooqBalanceRepositoryTest {
     fun setUp() {
         // The connection is held for the whole test: an in-memory H2 database lives exactly as long
         // as its last open connection, so closing it in tearDown discards the database too.
-        connection = DriverManager.getConnection(
-            "jdbc:h2:mem:balance-${UUID.randomUUID()};MODE=MYSQL;DATABASE_TO_UPPER=false"
-        )
+        url = "jdbc:h2:mem:balance-${UUID.randomUUID()};MODE=MYSQL;DATABASE_TO_UPPER=false"
+        connection = DriverManager.getConnection(url)
         // The plugin's own migration script, applied directly rather than through Flyway: Flyway
         // logs at info through Medieval Factions' SLF4J binding on the test classpath, which needs
         // a Bukkit server that does not exist here.
@@ -51,7 +63,7 @@ class JooqBalanceRepositoryTest {
         // binding, from a static initializer whose failure would poison jOOQ for the whole JVM.
         System.setProperty("org.jooq.no-logo", "true")
         System.setProperty("org.jooq.no-tips", "true")
-        val dsl = DSL.using(connection, SQLDialect.H2, Settings().withRenderSchema(false))
+        val dsl = DSL.using(connection, dialect, Settings().withRenderSchema(false))
         repository = JooqBalanceRepository(dsl)
     }
 
@@ -149,7 +161,118 @@ class JooqBalanceRepositoryTest {
         assertEquals(0, repository.getBalance(alice, gold)?.balance)
     }
 
+    /**
+     * Two writers that both read version 1 race to save over it: exactly one wins and the other is
+     * told it lost, rather than both reporting success while one write vanished.
+     */
+    @Test
+    fun `of two writers holding the same version exactly one is saved and the other is refused`() {
+        val read = repository.upsert(Balance(alice, gold, balance = 10))
+
+        repository.upsert(read.copy(balance = 20))
+        assertThrows<OptimisticLockingFailureException> { repository.upsert(read.copy(balance = 30)) }
+
+        assertEquals(Balance(alice, gold, version = 2, balance = 20), repository.getBalance(alice, gold))
+    }
+
+    /**
+     * Real concurrency over separate connections: each thread repeatedly reads the balance, adds one
+     * and saves, retrying when refused. With working optimistic locking no increment is lost.
+     */
+    @Test
+    fun `concurrent read-modify-write increments over separate connections lose nothing`() {
+        repository.upsert(Balance(alice, gold, balance = 0))
+        val pool = JdbcConnectionPool.create(url, "", "")
+        try {
+            val threads = 6
+            val incrementsPerThread = 40
+            val conflicts = AtomicInteger()
+            val start = CountDownLatch(1)
+            val executor = Executors.newFixedThreadPool(threads)
+            val futures = (1..threads).map {
+                executor.submit {
+                    val repo = JooqBalanceRepository(DSL.using(pool, dialect, Settings().withRenderSchema(false)))
+                    start.await()
+                    repeat(incrementsPerThread) {
+                        while (true) {
+                            val current = requireNotNull(repo.getBalance(alice, gold))
+                            try {
+                                repo.upsert(current.copy(balance = current.balance + 1))
+                                break
+                            } catch (e: OptimisticLockingFailureException) {
+                                conflicts.incrementAndGet()
+                            }
+                        }
+                    }
+                }
+            }
+            start.countDown()
+            futures.forEach { it.get(60, TimeUnit.SECONDS) }
+            executor.shutdown()
+
+            val stored = requireNotNull(repository.getBalance(alice, gold))
+            assertEquals(threads * incrementsPerThread, stored.balance)
+            assertEquals(threads * incrementsPerThread + 1, stored.version)
+        } finally {
+            pool.dispose()
+        }
+    }
+
+    /** Two first saves of one balance at once: one inserts it, the other is refused instead of failing with a raw SQL error. */
+    @Test
+    fun `an insert that loses the race to insert the same balance is refused as a conflict`() {
+        repository.upsert(Balance(alice, gold, balance = 5))
+
+        assertThrows<OptimisticLockingFailureException> {
+            repository.upsert(Balance(alice, gold, version = 0, balance = 7))
+        }
+
+        assertEquals(5, repository.getBalance(alice, gold)?.balance)
+    }
+
+    /**
+     * A version check folded into an upsert (`ON DUPLICATE KEY UPDATE col = CASE WHEN version = ?`
+     * for MySQL and MariaDB) is not enough there: the MariaDB driver reports the rows such a
+     * statement found, not changed, so a stale write counted as saved while changing nothing. H2
+     * cannot reproduce that row count, so the statements themselves are checked: a stale write must
+     * be a guarded `UPDATE` that matches no row, and no upsert statement may be issued at all.
+     */
+    @Test
+    fun `a stale write is a guarded update and no upsert statement is ever issued`() {
+        val statements = mutableListOf<String>()
+        val capturing = JooqBalanceRepository(
+            DSL.using(
+                DefaultConfiguration()
+                    .set(connection)
+                    .set(dialect)
+                    .set(Settings().withRenderSchema(false))
+                    .set(DefaultExecuteListenerProvider(object : DefaultExecuteListener() {
+                        override fun executeStart(ctx: ExecuteContext) {
+                            ctx.sql()?.let { statements += it.lowercase() }
+                        }
+                    }))
+            )
+        )
+        val read = capturing.upsert(Balance(alice, gold, balance = 10))
+        capturing.upsert(read)
+
+        assertThrows<OptimisticLockingFailureException> { capturing.upsert(read.copy(balance = 999)) }
+
+        assertTrue(statements.none { "on duplicate key" in it || "merge into" in it || "on conflict" in it }, statements.joinToString("\n"))
+        assertTrue(statements.any { it.startsWith("update") && "version" in it.substringAfter(" where ") }, statements.joinToString("\n"))
+    }
+
     private companion object {
         const val MIGRATION = "/com/dansplugins/currencies/db/migration/V1__Initial_version.sql"
     }
+}
+
+
+/**
+ * Every balance repository test again, with statements rendered for MySQL and MariaDB (run on H2 in
+ * its MySQL mode). The upsert this repository used before rendered differently for that dialect
+ * and let a write from a stale version through as a silent no-op.
+ */
+class JooqBalanceRepositoryMySqlDialectTest : JooqBalanceRepositoryTest() {
+    override val dialect: SQLDialect = SQLDialect.MYSQL
 }

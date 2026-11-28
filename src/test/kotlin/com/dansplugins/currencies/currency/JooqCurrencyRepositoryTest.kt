@@ -12,6 +12,10 @@ import org.bukkit.UnsafeValues
 import org.bukkit.inventory.ItemFactory
 import org.bukkit.inventory.ItemStack
 import org.bukkit.inventory.meta.ItemMeta
+import org.jooq.ExecuteContext
+import org.jooq.impl.DefaultExecuteListener
+import org.jooq.impl.DefaultConfiguration
+import org.jooq.impl.DefaultExecuteListenerProvider
 import org.jooq.SQLDialect
 import org.jooq.conf.Settings
 import org.jooq.exception.DataAccessException
@@ -36,7 +40,10 @@ import java.util.UUID
  * The item column goes through the real Bukkit object serialization. Only the two server lookups
  * that serialization makes are stubbed, and item meta is absent because it needs a real server.
  */
-class JooqCurrencyRepositoryTest {
+open class JooqCurrencyRepositoryTest {
+
+    /** The jOOQ dialect statements are rendered in; see [JooqCurrencyRepositoryMySqlDialectTest]. */
+    protected open val dialect: SQLDialect = SQLDialect.H2
 
     private val goldId = CurrencyId("gold")
     private val silverId = CurrencyId("silver")
@@ -65,7 +72,7 @@ class JooqCurrencyRepositoryTest {
         // binding, from a static initializer whose failure would poison jOOQ for the whole JVM.
         System.setProperty("org.jooq.no-logo", "true")
         System.setProperty("org.jooq.no-tips", "true")
-        val dsl = DSL.using(connection, SQLDialect.H2, Settings().withRenderSchema(false))
+        val dsl = DSL.using(connection, dialect, Settings().withRenderSchema(false))
         repository = JooqCurrencyRepository(dsl)
     }
 
@@ -205,7 +212,84 @@ class JooqCurrencyRepositoryTest {
         assertEquals(silver, repository.getCurrency(silverId))
     }
 
+    /**
+     * A mint and a rename that both read version 1: the second to save is refused, so neither the
+     * minted total nor the new name can be silently overwritten by the other's stale copy.
+     */
+    @Test
+    fun `of two changes made from the same version exactly one is saved and the other is refused`() {
+        val read = repository.upsert(gold())
+
+        repository.upsert(read.copy(amount = 10))
+        assertThrows<OptimisticLockingFailureException> { repository.upsert(read.copy(name = "Royal Gold")) }
+
+        val stored = requireNotNull(repository.getCurrency(goldId))
+        assertEquals(10, stored.amount)
+        assertEquals("Gold", stored.name)
+        assertEquals(2, stored.version)
+    }
+
+    @Test
+    fun `inserting a currency whose id is already stored is refused as a conflict`() {
+        val first = repository.upsert(gold())
+
+        assertThrows<OptimisticLockingFailureException> {
+            repository.upsert(gold().copy(name = "Other"))
+        }
+
+        assertEquals(first, repository.getCurrency(goldId))
+    }
+
+    @Test
+    fun `the largest minted total an integer holds is stored and read back`() {
+        val saved = repository.upsert(gold().copy(amount = Int.MAX_VALUE))
+
+        assertEquals(Int.MAX_VALUE, repository.getCurrency(saved.id)?.amount)
+    }
+
+    /**
+     * A version check folded into an upsert (`ON DUPLICATE KEY UPDATE col = CASE WHEN version = ?`
+     * for MySQL and MariaDB) is not enough there: the MariaDB driver reports the rows such a
+     * statement found, not changed, so a stale write counted as saved while changing nothing. H2
+     * cannot reproduce that row count, so the statements themselves are checked: a stale write must
+     * be a guarded `UPDATE` that matches no row, and no upsert statement may be issued at all.
+     */
+    @Test
+    fun `a stale write is a guarded update and no upsert statement is ever issued`() {
+        val statements = mutableListOf<String>()
+        val capturing = JooqCurrencyRepository(
+            DSL.using(
+                DefaultConfiguration()
+                    .set(connection)
+                    .set(dialect)
+                    .set(Settings().withRenderSchema(false))
+                    .set(DefaultExecuteListenerProvider(object : DefaultExecuteListener() {
+                        override fun executeStart(ctx: ExecuteContext) {
+                            ctx.sql()?.let { statements += it.lowercase() }
+                        }
+                    }))
+            )
+        )
+        val read = capturing.upsert(gold())
+        capturing.upsert(read)
+
+        assertThrows<OptimisticLockingFailureException> { capturing.upsert(read.copy(amount = 999)) }
+
+        assertTrue(statements.none { "on duplicate key" in it || "merge into" in it || "on conflict" in it }, statements.joinToString("\n"))
+        assertTrue(statements.any { it.startsWith("update") && "version" in it.substringAfter(" where ") }, statements.joinToString("\n"))
+    }
+
     private companion object {
         const val MIGRATION = "/com/dansplugins/currencies/db/migration/V1__Initial_version.sql"
     }
+}
+
+
+/**
+ * Every currency repository test again, with statements rendered for MySQL and MariaDB (run on H2
+ * in its MySQL mode). The upsert this repository used before rendered differently for that dialect
+ * and let a write from a stale version through as a silent no-op.
+ */
+class JooqCurrencyRepositoryMySqlDialectTest : JooqCurrencyRepositoryTest() {
+    override val dialect: SQLDialect = SQLDialect.MYSQL
 }

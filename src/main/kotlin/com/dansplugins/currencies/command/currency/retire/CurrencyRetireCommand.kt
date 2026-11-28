@@ -70,7 +70,7 @@ class CurrencyRetireCommand(private val plugin: Currencies) : CommandExecutor, T
                 return@runCommandTaskAsync
             }
             if (isConfirm) {
-                currencyService.save(currency.copy(status = RETIRED)).onFailure {
+                currencyService.update(currency.id) { it.copy(status = RETIRED) }.onFailure {
                     sender.sendMessage("${BukkitChatColor.RED}Failed to save currency.")
                     plugin.logger.log(SEVERE, "Failed to save currency: ${it.reason.message}", it.reason.cause)
                     return@runCommandTaskAsync

@@ -1,5 +1,6 @@
 package com.dansplugins.currencies.command.currency.set.name
 
+import com.dansplugins.currencies.currency.stubUpdatesThroughSave
 import com.dansplugins.currencies.Currencies
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
@@ -7,6 +8,7 @@ import com.dansplugins.factionsystem.faction.MfFaction
 import com.dansplugins.factionsystem.faction.MfFactionId
 import com.dansplugins.factionsystem.faction.role.MfFactionRole
 import com.dansplugins.factionsystem.failure.ServiceFailure
+import com.dansplugins.factionsystem.failure.ServiceFailureType.CONFLICT
 import com.dansplugins.factionsystem.failure.ServiceFailureType.GENERAL
 import com.dansplugins.factionsystem.player.MfPlayerId
 import dev.forkhandles.result4k.Failure
@@ -38,6 +40,11 @@ class CurrencySetNameCommandTest {
         every { name } returns "currencies"
     }
     private val currencyService = plugin.services.currencyService
+
+    // Changes to a currency go through CurrencyService.update / rename; see stubUpdatesThroughSave.
+    init {
+        currencyService.stubUpdatesThroughSave()
+    }
     private val bukkitCommand = mockk<Command>(relaxed = true)
     private val setNameCommand = CurrencySetNameCommand(plugin)
 
@@ -401,6 +408,21 @@ class CurrencySetNameCommandTest {
         val sender = player()
         assertEquals(
             listOf("${RED}Failed to save currency."),
+            messagesSentBy(sender, "Gold", "Platinum")
+        )
+        verify(exactly = 0) { sender.performCommand(any()) }
+    }
+
+    /** The name was free when checked, but another currency took it before the rename was saved. */
+    @Test
+    fun `a name taken between the check and the save is reported as taken`() {
+        currencyLookupReturns(gold)
+        playerFaction()
+        every { currencyService.rename(any(), any()) } returns
+            Failure(ServiceFailure(CONFLICT, "There is already a currency named Platinum", IllegalStateException()))
+        val sender = player()
+        assertEquals(
+            listOf("${RED}There is already a currency with that name."),
             messagesSentBy(sender, "Gold", "Platinum")
         )
         verify(exactly = 0) { sender.performCommand(any()) }

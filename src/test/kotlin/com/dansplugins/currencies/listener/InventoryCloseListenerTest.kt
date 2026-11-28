@@ -8,6 +8,7 @@ import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
 import com.dansplugins.factionsystem.faction.MfFactionId
 import com.dansplugins.factionsystem.failure.ServiceFailure
+import com.dansplugins.factionsystem.failure.ServiceFailureType.CONFLICT
 import com.dansplugins.factionsystem.failure.ServiceFailureType.GENERAL
 import com.dansplugins.factionsystem.player.MfPlayerId
 import dev.forkhandles.result4k.Failure
@@ -171,6 +172,54 @@ class InventoryCloseListenerTest {
         close(coinpurse(), listOf(coin(goldItem, 1), coin(silverItem, 2)))
         assertEquals(listOf("${RED}Failed to save balance for Gold: database unavailable"), messages)
         verify(exactly = 1) { balanceService.save(Balance(playerId, silver.id, balance = 2)) }
+    }
+
+    /**
+     * The coinpurse holds the whole balance, so a save refused because the stored version moved on
+     * is written again over the newer version rather than the coins in it being lost.
+     */
+    @Test
+    fun `a save refused as a conflict is retried over the latest version and the coins are kept`() {
+        every { balanceService.getBalance(playerId, gold.id) } returnsMany listOf(
+            Balance(playerId, gold.id, version = 1, balance = 9),
+            Balance(playerId, gold.id, version = 2, balance = 9)
+        )
+        every { balanceService.save(match { it.currencyId == gold.id && it.version == 1 }) } returns
+            Failure(ServiceFailure(CONFLICT, "Invalid version: 1", RuntimeException("Invalid version: 1")))
+        every { balanceService.save(match { it.currencyId == gold.id && it.version == 2 }) } answers { Success(firstArg()) }
+        val messages = mutableListOf<String>()
+        every { player.sendMessage(capture(messages)) } returns Unit
+
+        close(coinpurse(), listOf(coin(goldItem, 3)))
+
+        assertEquals(emptyList<String>(), messages)
+        verify(exactly = 1) { balanceService.save(Balance(playerId, gold.id, version = 2, balance = 3)) }
+    }
+
+    @Test
+    fun `a save that keeps conflicting is given up after a few attempts and the lost coins are logged`() {
+        every { balanceService.getBalance(playerId, gold.id) } returns Balance(playerId, gold.id, version = 1, balance = 9)
+        val conflict = RuntimeException("Invalid version: 1")
+        every { balanceService.save(match { it.currencyId == gold.id }) } returns
+            Failure(ServiceFailure(CONFLICT, "Invalid version: 1", conflict))
+        val logged = mutableListOf<String>()
+        every { plugin.logger.log(SEVERE, capture(logged), any<Throwable>()) } returns Unit
+
+        close(coinpurse(), listOf(coin(goldItem, 3)))
+
+        verify(exactly = 3) { balanceService.save(match { it.currencyId == gold.id }) }
+        assertTrue(logged.single().contains("held 3 Gold (gold), which were not saved"), logged.single())
+        assertTrue(logged.single().contains(playerUuid.toString()), logged.single())
+    }
+
+    @Test
+    fun `a failure other than a conflict is not retried`() {
+        every { balanceService.save(match { it.currencyId == gold.id }) } returns
+            Failure(ServiceFailure(GENERAL, "database unavailable", RuntimeException("database unavailable")))
+
+        close(coinpurse(), listOf(coin(goldItem, 1)))
+
+        verify(exactly = 1) { balanceService.save(match { it.currencyId == gold.id }) }
     }
 
     @Test

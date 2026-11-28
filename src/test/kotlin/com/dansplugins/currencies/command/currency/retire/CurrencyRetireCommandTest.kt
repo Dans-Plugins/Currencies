@@ -1,5 +1,6 @@
 package com.dansplugins.currencies.command.currency.retire
 
+import com.dansplugins.currencies.currency.stubUpdatesThroughSave
 import com.dansplugins.currencies.Currencies
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
@@ -39,6 +40,11 @@ class CurrencyRetireCommandTest {
         every { name } returns "currencies"
     }
     private val currencyService = plugin.services.currencyService
+
+    // Changes to a currency go through CurrencyService.update / rename; see stubUpdatesThroughSave.
+    init {
+        currencyService.stubUpdatesThroughSave()
+    }
     private val bukkitCommand = mockk<Command>(relaxed = true)
     private val retireCommand = CurrencyRetireCommand(plugin)
 

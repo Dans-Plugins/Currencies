@@ -1,5 +1,10 @@
 package com.dansplugins.currencies.command.currency.mint
 
+import com.dansplugins.currencies.currency.CurrencyStatus
+import com.dansplugins.currencies.currency.CurrencyUpdateRefusedException
+import com.dansplugins.currencies.persistence.WritesInFlight
+import com.dansplugins.factionsystem.failure.ServiceFailureType.RULES_VIOLATION
+import com.dansplugins.currencies.currency.stubUpdatesThroughSave
 import com.dansplugins.currencies.Currencies
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
@@ -29,6 +34,7 @@ import org.bukkit.entity.Player
 import org.bukkit.inventory.ItemStack
 import org.bukkit.inventory.PlayerInventory
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -50,6 +56,11 @@ class CurrencyMintCommandTest {
         every { name } returns "currencies"
     }
     private val currencyService = plugin.services.currencyService
+
+    // Changes to a currency go through CurrencyService.update / rename; see stubUpdatesThroughSave.
+    init {
+        currencyService.stubUpdatesThroughSave()
+    }
     private val playerService = plugin.medievalFactions.services.playerService
     private val bukkitCommand = mockk<Command>(relaxed = true)
     private val mintCommand = CurrencyMintCommand(plugin)
@@ -529,6 +540,99 @@ class CurrencyMintCommandTest {
         assertEquals(listOf("${GREEN}Minted 5 x Gold."), messagesSentBy(player(), "Gold", "5"))
         assertEquals(155, stored.amount)
         assertEquals(listOf(5), itemsGiven().map(ItemStack::getAmount))
+    }
+
+    /** A huge amount with no cost used to create that many coins as item entities, and could overflow the minted total. */
+    @Test
+    fun `an amount above the most one mint may make is refused before anything is saved`() {
+        config()
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        val tooMany = (CurrencyMintCommand.MAX_MINT_AMOUNT + 1).toString()
+        assertEquals(
+            listOf("${RED}At most ${CurrencyMintCommand.MAX_MINT_AMOUNT} coins can be minted at once."),
+            messagesSentBy(player(), "Gold", tooMany)
+        )
+        verify(exactly = 0) { currencyService.save(any()) }
+        verify(exactly = 0) { inventory.addItem(*anyVararg()) }
+    }
+
+    @Test
+    fun `the most one mint may make is allowed`() {
+        config()
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        val max = CurrencyMintCommand.MAX_MINT_AMOUNT
+        assertEquals(listOf("${GREEN}Minted $max x Gold."), messagesSentBy(player(), "Gold", max.toString()))
+        assertEquals(gold.amount + max, savedCurrency().amount)
+    }
+
+    /** The minted total is an integer column: a mint that would wrap it negative is refused and its cost handed back. */
+    @Test
+    fun `a mint that would overflow the minted total is refused and the item cost handed back`() {
+        config(itemCostEnabled = true)
+        val nearlyFull = gold.copy(amount = Int.MAX_VALUE - 2)
+        currencyLookupReturns(nearlyFull)
+        factionOwning(nearlyFull)
+        every { inventory.containsAtLeast(any(), 3) } returns true
+        every { inventory.removeItem(*anyVararg()) } returns hashMapOf()
+        assertEquals(
+            listOf("${RED}No more of this currency can be minted: its minted total would exceed ${Int.MAX_VALUE}."),
+            messagesSentBy(player(), "Gold", "3")
+        )
+        verify(exactly = 0) { currencyService.save(any()) }
+        assertEquals(listOf(Material.GOLD_INGOT to 3), itemsGiven().map { it.type to it.amount })
+    }
+
+    /** Coins used to be handed over as one stack of the whole amount, larger than the item can stack. */
+    @Test
+    fun `coins are given in stacks no larger than the item stacks`() {
+        config()
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        messagesSentBy(player(), "Gold", "150")
+        val given = mutableListOf<ItemStack>()
+        verify(exactly = 3) { inventory.addItem(capture(given)) }
+        assertEquals(listOf(64, 64, 22), given.map(ItemStack::getAmount))
+    }
+
+    /** A retirement saved while the mint was being recorded wins: nothing is minted and the cost goes back. */
+    @Test
+    fun `a currency retired while the mint is recorded is not minted and the item cost is handed back`() {
+        config(itemCostEnabled = true)
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        every { inventory.containsAtLeast(any(), 2) } returns true
+        every { inventory.removeItem(*anyVararg()) } returns hashMapOf()
+        // The lookup at the start sees it active; by the time the minted total is saved it is retired.
+        every { currencyService.update(any(), any()) } answers {
+            try {
+                secondArg<(Currency) -> Currency>()(gold.copy(status = CurrencyStatus.RETIRED))
+                error("the change should have refused a retired currency")
+            } catch (e: CurrencyUpdateRefusedException) {
+                Failure(ServiceFailure(RULES_VIOLATION, e.message!!, e))
+            }
+        }
+        assertEquals(listOf("${RED}That currency is no longer active."), messagesSentBy(player(), "Gold", "2"))
+        assertEquals(listOf(Material.GOLD_INGOT to 2), itemsGiven().map { it.type to it.amount })
+    }
+
+    /** Counted while recorded, so that a disable waits for the save instead of closing the database under it. */
+    @Test
+    fun `a mint is counted as in flight while it is recorded`() {
+        config()
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        val inFlight = WritesInFlight()
+        every { plugin.mintsInFlight } returns inFlight
+        var idleDuringSave = true
+        every { currencyService.save(any()) } answers {
+            idleDuringSave = inFlight.isIdle
+            Success(firstArg())
+        }
+        messagesSentBy(player(), "Gold", "1")
+        assertFalse(idleDuringSave, "the mint was not counted as in flight while it was saved")
+        assertTrue(inFlight.isIdle)
     }
 
     /** #225: a zero or negative amount credited power back and lowered the minted total. */

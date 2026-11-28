@@ -4,7 +4,12 @@ import com.dansplugins.currencies.Currencies
 import com.dansplugins.currencies.balance.Balance
 import com.dansplugins.currencies.coinpurse.CoinpurseInventoryHolder
 import com.dansplugins.factionsystem.player.MfPlayerId
-import dev.forkhandles.result4k.onFailure
+import com.dansplugins.currencies.currency.Currency
+import com.dansplugins.currencies.currency.CurrencyId
+import com.dansplugins.factionsystem.failure.ServiceFailure
+import com.dansplugins.factionsystem.failure.ServiceFailureType.CONFLICT
+import dev.forkhandles.result4k.Failure
+import dev.forkhandles.result4k.Success
 import org.bukkit.ChatColor.RED
 import org.bukkit.entity.Player
 import org.bukkit.event.EventHandler
@@ -57,20 +62,15 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
             }
             val playerId = MfPlayerId.fromBukkitPlayer(player)
             currencies.forEach { currency ->
+                val newBalance = newBalances[currency] ?: 0
                 try {
-                    val newBalance = newBalances[currency] ?: 0
-                    val balance = balanceService.getBalance(playerId, currency.id)
-                        ?.copy(balance = newBalance)
-                        ?: Balance(playerId, currency.id, balance = newBalance)
-                    balanceService.save(balance).onFailure {
-                        player.sendMessage("${RED}Failed to save balance for ${currency.name}: ${it.reason.message}")
-                        plugin.logger.log(SEVERE, "Failed to save balance: ${it.reason.message}", it.reason.cause)
-                        return@forEach
-                    }
+                    val failure = saveBalance(playerId, currency.id, newBalance) ?: return@forEach
+                    player.sendMessage("${RED}Failed to save balance for ${currency.name}: ${failure.message}")
+                    plugin.logger.log(SEVERE, "Failed to save balance: ${failure.message}. ${lostCoins(player, currency, newBalance)}", failure.cause)
                 } catch (e: Exception) {
                     // One currency failing must not stop the others being saved.
                     player.sendMessage("${RED}Failed to save balance for ${currency.name}: ${e.message}")
-                    plugin.logger.log(SEVERE, "Failed to save balance for ${currency.name} (${player.name}): ${e.message}", e)
+                    plugin.logger.log(SEVERE, "Failed to save balance for ${currency.name} (${player.name}): ${e.message}. ${lostCoins(player, currency, newBalance)}", e)
                 }
             }
         } catch (e: Exception) {
@@ -79,6 +79,40 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
         } finally {
             plugin.coinpurseSaves.end(player.uniqueId)
         }
+    }
+
+    /**
+     * Stores [newBalance], the coinpurse's whole content of one currency, as the player's balance.
+     * It is a total rather than a change, so on a version conflict (a write that landed since the
+     * balance was read) it is simply written again over the latest version, up to
+     * [MAX_SAVE_ATTEMPTS] times, instead of the coins in the coinpurse being lost. Returns the last
+     * failure, or null once saved.
+     */
+    private fun saveBalance(playerId: MfPlayerId, currencyId: CurrencyId, newBalance: Int): ServiceFailure? {
+        val balanceService = plugin.services.balanceService
+        var failure: ServiceFailure? = null
+        repeat(MAX_SAVE_ATTEMPTS) {
+            val balance = balanceService.getBalance(playerId, currencyId)
+                ?.copy(balance = newBalance)
+                ?: Balance(playerId, currencyId, balance = newBalance)
+            when (val result = balanceService.save(balance)) {
+                is Success -> return null
+                is Failure -> {
+                    failure = result.reason
+                    if (result.reason.type != CONFLICT) return result.reason
+                }
+            }
+        }
+        return failure
+    }
+
+    /** What a failed save cost the player, logged so that staff can restore it by hand. */
+    private fun lostCoins(player: Player, currency: Currency, newBalance: Int) =
+        "The coinpurse of ${player.name} (${player.uniqueId}) held $newBalance ${currency.name} (${currency.id.value}), " +
+            "which were not saved; the stored balance is unchanged"
+
+    private companion object {
+        const val MAX_SAVE_ATTEMPTS = 3
     }
 
 }
