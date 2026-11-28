@@ -1,0 +1,9 @@
+{
+  "name": "currencies-smoke",
+  "private": true,
+  "description": "Live-server smoke test for Currencies (see CONTRIBUTING.md)",
+  "license": "GPL-3.0",
+  "dependencies": {
+    "mineflayer": "4.37.1"
+  }
+}
