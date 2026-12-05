@@ -1,6 +1,8 @@
 package com.dansplugins.currencies.listener
 
 import com.dansplugins.currencies.Currencies
+import com.dansplugins.currencies.item.isCoin
+import com.dansplugins.currencies.item.isEmptyItem
 import org.bukkit.ChatColor.RED
 import org.bukkit.event.EventHandler
 import org.bukkit.event.Listener
@@ -10,13 +12,18 @@ class InventoryDragListener(private val plugin: Currencies) : Listener {
 
     @EventHandler
     fun onInventoryDrag(event: InventoryDragEvent) {
-        if (!plugin.config.getBoolean("currencies.disallowSmelting")) return
-        if (event.inventory.type !in SMELTING_INVENTORY_TYPES) return
-        // Raw slots below the top inventory's size belong to the furnace; the rest are the player's inventory
+        // Raw slots below the top inventory's size belong to it; the rest are the player's inventory
         if (event.rawSlots.none { it < event.inventory.size }) return
-        val currencyService = plugin.services.currencyService
-        if (currencyService.currencies.none { it.item.isSimilar(event.oldCursor) }) return
-        event.whoClicked.sendMessage("${RED}You can't smelt a currency.")
+        val currencies = plugin.services.currencyService.currencies
+        if (isCoinpurse(event.inventory)) {
+            if (isEmptyItem(event.oldCursor) || currencies.isCoin(event.oldCursor)) return
+            event.whoClicked.sendMessage("${RED}Only currencies can be kept in a coinpurse.")
+            event.isCancelled = true
+            return
+        }
+        val guard = CoinGuard.active(plugin, event.inventory.type) ?: return
+        if (!currencies.isCoin(event.oldCursor)) return
+        event.whoClicked.sendMessage("$RED${guard.message}")
         event.isCancelled = true
     }
 

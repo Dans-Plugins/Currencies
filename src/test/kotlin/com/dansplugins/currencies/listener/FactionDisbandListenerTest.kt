@@ -13,7 +13,10 @@ import dev.forkhandles.result4k.Success
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import org.bukkit.event.EventHandler
+import org.bukkit.event.EventPriority
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.util.logging.Level.SEVERE
@@ -81,5 +84,23 @@ class FactionDisbandListenerTest {
         disband()
         verify(exactly = 1) { plugin.logger.log(SEVERE, "Failed to save currency: database unavailable", failure) }
         verify(exactly = 1) { currencyService.save(silver.copy(status = RETIRED)) }
+    }
+
+    @Test
+    fun `currencies are only retired once no other plugin has cancelled the disband`() {
+        // Medieval Factions fires the event before deleting the faction, and it can be cancelled.
+        val handler = FactionDisbandListener::class.java.getMethod("onFactionDisband", FactionDisbandEvent::class.java)
+            .getAnnotation(EventHandler::class.java)
+        assertEquals(EventPriority.MONITOR, handler.priority)
+        assertTrue(handler.ignoreCancelled)
+    }
+
+    @Test
+    fun `disbanding never deletes a currency or a balance`() {
+        every { currencyService.getCurrencies(factionId) } returns listOf(gold)
+        val balanceService = plugin.services.balanceService
+        disband()
+        verify(exactly = 0) { balanceService.save(any()) }
+        assertEquals(listOf(gold.copy(status = RETIRED)), savedCurrencies)
     }
 }

@@ -10,6 +10,8 @@ import com.dansplugins.currencies.command.runCommandTaskSync
 import com.dansplugins.currencies.command.unquoteSafely
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
+import com.dansplugins.currencies.item.renamedCoinItem
+import com.dansplugins.currencies.listener.CoinNameRefreshListener
 import com.dansplugins.factionsystem.player.MfPlayerId
 import dev.forkhandles.result4k.onFailure
 import org.bukkit.ChatColor.GREEN
@@ -114,13 +116,18 @@ class CurrencySetNameCommand(private val plugin: Currencies) : CommandExecutor, 
                 player.sendMessage("${RED}Your role in this faction does not give you permission to change the name of this currency.")
                 return@runCommandTaskAsync
             }
-            val updatedCurrency = currencyService.save(currency.copy(name = newName)).onFailure {
+            // The coin item's display name follows the rename when it was the currency's name (#182).
+            val renamedItem = renamedCoinItem(currency, newName)
+            val updatedCurrency = currencyService.save(currency.copy(name = newName, item = renamedItem ?: currency.item)).onFailure {
                 player.sendMessage("${RED}Failed to save currency.")
                 plugin.logger.log(Level.SEVERE, "Failed to save currency: ${it.reason.message}", it.reason.cause)
                 return@runCommandTaskAsync
             }
             player.sendMessage("${GREEN}Currency name changed from ${currency.name} to ${updatedCurrency.name}.")
             plugin.runCommandTaskSync(player, "showing the renamed currency") {
+                if (renamedItem != null) {
+                    plugin.server.onlinePlayers.forEach { CoinNameRefreshListener.refreshPlayer(plugin, it) }
+                }
                 if (player.isOnline) player.performCommand("currency info ${currency.id.value}")
             }
         }
