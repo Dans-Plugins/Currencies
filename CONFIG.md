@@ -2,6 +2,8 @@
 
 All configuration options are found in `plugins/Currencies/config.yml`. The file is generated automatically on first run.
 
+At startup, every `coinpurse` and `currencies` setting with an unusable value (a boolean written in quotes, a number out of range, text where a number belongs) is logged as a warning naming the setting and the default used in its place.
+
 ---
 
 ## version
@@ -57,7 +59,7 @@ database:
 
 **Type:** integer
 **Default:** `54`
-**Description:** The number of inventory slots in a player's coinpurse. Must be a multiple of 9 and no greater than 54.
+**Description:** The number of inventory slots in a player's coinpurse. Must be a multiple of 9 from 9 to 54; any other value is logged as a warning at startup and `54` is used instead.
 
 **Example:**
 ```yaml
@@ -99,7 +101,7 @@ currencies:
 
 **Type:** decimal
 **Default:** `1`
-**Description:** The amount of power deducted from the minting player per coin minted, so minting `n` coins costs `n × powerCost`. Decimal values are supported. Only relevant when `powerCostEnabled` is `true`.
+**Description:** The amount of power deducted from the minting player per coin minted, so minting `n` coins costs `n × powerCost`. Decimal values are supported. Only relevant when `powerCostEnabled` is `true`. A negative, non-finite or non-numeric value is logged as a warning at startup and `1` is used instead.
 
 **Example:**
 ```yaml

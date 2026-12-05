@@ -32,7 +32,12 @@ class CurrenciesFactionPermissionsTest {
     init {
         every { medievalFactionsPermissions.wrapSimplePermission("CREATE_CURRENCY", "Create currency", false) } returns createCurrencyType
         every { medievalFactionsPermissions.addPermissionType(any()) } answers { registered += firstArg<MfFactionPermissionType>() }
-        every { medievalFactionsPermissions.parse(any()) } answers { MfFactionPermission(firstArg(), "Parsed", false) }
+        // As in Medieval Factions, CREATE_CURRENCY parses only once a type for it has been registered.
+        every { medievalFactionsPermissions.parse(any()) } answers {
+            val name = firstArg<String>()
+            if (name == "CREATE_CURRENCY" && registered.none { it === createCurrencyType }) null
+            else MfFactionPermission(name, "Parsed", false)
+        }
     }
 
     private val permissions = CurrenciesFactionPermissions(plugin)
@@ -45,6 +50,20 @@ class CurrenciesFactionPermissionsTest {
             listOf(RetireCurrency::class, ChangeCurrencyName::class, ChangeCurrencyDescription::class, MintCurrency::class),
             registered.drop(1).map { it::class }
         )
+    }
+
+    /** Medieval Factions cannot unregister a type, so the one from before a reload of Currencies alone is still there. */
+    @Test
+    fun `does not register the create permission again when Medieval Factions already parses it`() {
+        val before = registered.size
+
+        CurrenciesFactionPermissions(plugin)
+
+        assertEquals(
+            listOf(RetireCurrency::class, ChangeCurrencyName::class, ChangeCurrencyDescription::class, MintCurrency::class),
+            registered.drop(before).map { it::class }
+        )
+        verify(exactly = 1) { medievalFactionsPermissions.wrapSimplePermission("CREATE_CURRENCY", "Create currency", false) }
     }
 
     @Test

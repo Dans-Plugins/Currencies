@@ -15,14 +15,18 @@ class CurrenciesFactionPermissions(private val plugin: Currencies) {
 
     init {
         val permissions = medievalFactions.factionPermissions
-        permissions.addPermissionType(permissions.wrapSimplePermission("CREATE_CURRENCY", "Create currency", false))
+        // Medieval Factions cannot unregister a permission type, so after Currencies is reloaded on
+        // its own the one registered last time is still there and still parses the name.
+        if (permissions.parse(CREATE_CURRENCY) == null) {
+            permissions.addPermissionType(permissions.wrapSimplePermission(CREATE_CURRENCY, "Create currency", false))
+        }
         permissions.addPermissionType(RetireCurrency(plugin))
         permissions.addPermissionType(ChangeCurrencyName(plugin))
         permissions.addPermissionType(ChangeCurrencyDescription(plugin))
         permissions.addPermissionType(MintCurrency(plugin))
     }
 
-    val createCurrency = medievalFactions.factionPermissions.parse("CREATE_CURRENCY")!!
+    val createCurrency = medievalFactions.factionPermissions.parse(CREATE_CURRENCY)!!
 
     // Medieval Factions parses these names through the permission types above, which look the
     // currency up in the currency service. A currency that is not (yet) there parses to null, so
@@ -76,6 +80,8 @@ class CurrenciesFactionPermissions(private val plugin: Currencies) {
     }
 
     companion object {
+        const val CREATE_CURRENCY = "CREATE_CURRENCY"
+
         fun retireCurrencyName(currencyId: CurrencyId) = "RETIRE_CURRENCY(${currencyId.value})"
         fun changeCurrencyNameName(currencyId: CurrencyId) = "CHANGE_CURRENCY_NAME(${currencyId.value})"
         fun changeCurrencyDescriptionName(currencyId: CurrencyId) = "CHANGE_CURRENCY_DESCRIPTION(${currencyId.value})"

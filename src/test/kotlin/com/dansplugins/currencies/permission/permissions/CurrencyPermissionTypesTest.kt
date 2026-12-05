@@ -44,6 +44,7 @@ class CurrencyPermissionTypesTest {
     init {
         val currencyService = CurrencyService(plugin, FakeCurrencyRepository(gold, silver, copper))
         every { plugin.services.currencyService } returns currencyService
+        every { plugin.currencyServiceIfReady } returns currencyService
     }
 
     @ParameterizedTest(name = "{0}")
@@ -103,6 +104,21 @@ class CurrencyPermissionTypesTest {
     @MethodSource("types")
     fun `lists no permissions for a faction without currencies`(prefix: String, label: String, create: (Currencies) -> MfFactionPermissionType) {
         assertEquals(emptyList<Any>(), create(plugin).permissionsFor(MfFactionId("no-currencies"), emptyList()))
+    }
+
+    /**
+     * Medieval Factions keeps a type after Currencies is disabled, reloaded on its own or fails to
+     * enable part-way, and asks it about permissions for every faction. It must then answer that it
+     * knows of no currency, rather than throw or answer from a closed plugin.
+     */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("types")
+    fun `knows no currency while Currencies is not enabled and set up`(prefix: String, label: String, create: (Currencies) -> MfFactionPermissionType) {
+        every { plugin.currencyServiceIfReady } returns null
+        val type = create(plugin)
+
+        assertNull(type.parse("$prefix(gold)"))
+        assertEquals(emptyList<Any>(), type.permissionsFor(MfFactionId("faction"), emptyList()))
     }
 
     companion object {

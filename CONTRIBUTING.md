@@ -60,6 +60,8 @@ Run the unit tests with:
 Linux: `./gradlew clean test`
 Windows: `.\gradlew.bat clean test`
 
+`./gradlew build` (and `./gradlew check`) also runs `checkMfLinkage`, which needs Python 3 and links every class, method and field the plugin uses from Medieval Factions against Medieval Factions release jars (downloaded once into the Gradle user home). Currencies compiles against the Medieval Factions 5.5.0 API, so a member whose signature changed in a later release compiles and passes the unit tests, then fails on a live server with `NoSuchMethodError`; this check fails the build instead. `-PmfLinkageVersions=all` checks every release from 5.5.0 to 11.2.0, and `-PskipMfLinkage` skips the check when building offline. A new Medieval Factions release is added to `mfLinkageJars` in `build.gradle` with its SHA-256, and to `NEWEST_TESTED` in `MedievalFactionsCompatibility`.
+
 For manual testing, start a local Spigot server using the helper script:
 
     ./up.sh
