@@ -4,6 +4,7 @@ import com.dansplugins.currencies.currency.stubUpdatesThroughSave
 import com.dansplugins.currencies.Currencies
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
+import com.dansplugins.currencies.item.mockCoinItem
 import com.dansplugins.factionsystem.faction.MfFaction
 import com.dansplugins.factionsystem.faction.MfFactionId
 import com.dansplugins.factionsystem.faction.role.MfFactionRole
@@ -232,6 +233,35 @@ class CurrencySetNameCommandTest {
     }
 
     @Test
+    fun `renaming gives the coin item the new name when it carried the old one, and updates coins held online (#182)`() {
+        val item = mockCoinItem("gold", displayName = "Gold")
+        val coinGold = gold.copy(item = item)
+        currencyLookupReturns(coinGold)
+        playerFaction()
+        val saved = savesSucceed()
+        val online = mockk<Player>(relaxed = true)
+        every { plugin.server.onlinePlayers } returns listOf(online)
+        messagesSentBy(player(), "Gold", "Platinum")
+        assertEquals("Platinum", saved.captured.name)
+        item.itemMeta!!.let { meta -> verify(exactly = 1) { meta.setDisplayName("Platinum") } }
+        verify(exactly = 1) { online.inventory }
+    }
+
+    @Test
+    fun `renaming leaves a coin item with its own name alone`() {
+        val item = mockCoinItem("gold", displayName = "Shiny Nugget")
+        val coinGold = gold.copy(item = item)
+        currencyLookupReturns(coinGold)
+        playerFaction()
+        val saved = savesSucceed()
+        val server = plugin.server
+        messagesSentBy(player(), "Gold", "Platinum")
+        assertEquals(coinGold.copy(name = "Platinum"), saved.captured)
+        item.itemMeta!!.let { meta -> verify(exactly = 0) { meta.setDisplayName(any()) } }
+        verify(exactly = 0) { server.onlinePlayers }
+    }
+
+    @Test
     fun `the currency may be given by its id`() {
         currencyLookupReturns(shinyGold)
         playerFaction()
@@ -418,7 +448,7 @@ class CurrencySetNameCommandTest {
     fun `a name taken between the check and the save is reported as taken`() {
         currencyLookupReturns(gold)
         playerFaction()
-        every { currencyService.rename(any(), any()) } returns
+        every { currencyService.rename(any(), any(), any()) } returns
             Failure(ServiceFailure(CONFLICT, "There is already a currency named Platinum", IllegalStateException()))
         val sender = player()
         assertEquals(

@@ -6,12 +6,19 @@ import com.dansplugins.factionsystem.event.faction.FactionDisbandEvent
 import com.dansplugins.factionsystem.faction.MfFactionId
 import dev.forkhandles.result4k.onFailure
 import org.bukkit.event.EventHandler
+import org.bukkit.event.EventPriority.MONITOR
 import org.bukkit.event.Listener
 import java.util.logging.Level.SEVERE
 
 class FactionDisbandListener(private val plugin: Currencies) : Listener {
 
-    @EventHandler
+    /**
+     * Medieval Factions fires this before the faction is deleted, and another plugin may cancel it.
+     * At MONITOR, skipping cancelled events, the currencies are only retired once the disband is
+     * certain to go ahead. Retiring only stops minting: no currency or balance is deleted, and
+     * coins and coinpurses keep their value.
+     */
+    @EventHandler(priority = MONITOR, ignoreCancelled = true)
     fun onFactionDisband(event: FactionDisbandEvent) {
         val factionId = event.factionId
         // Medieval Factions can fire this on the main thread (a faction disbanded for lack of

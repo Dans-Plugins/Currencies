@@ -12,8 +12,9 @@ import java.lang.reflect.Modifier
  * Copies Medieval Factions' data classes without linking against their generated `copy` methods.
  *
  * Currencies is compiled against Medieval Factions 5.5.0, and a Kotlin data class's `copy` changes
- * its JVM signature whenever a property is added. `MfFaction` gained one between 7.0.0 and 10.2.0,
- * `MfFactionRole` one in 11.1.0 (role prefixes) and `MfPlayer` one in 11.2.0, so a direct call to
+ * its JVM signature whenever a property is added. Linked against the release jars
+ * (`scripts/check_mf_linkage.py`), `MfFaction` gained one in 8.0.0, and `MfFactionRole` and
+ * `MfPlayer` one each in 11.0.0, so a direct call to
  * `copy(...)` compiled here fails with `NoSuchMethodError` on those versions. These helpers find
  * the running version's `copy` and `componentN` methods by reflection, pass every property through
  * unchanged, and replace only the ones asked for, matched by parameter type (or position, where a

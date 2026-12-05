@@ -59,7 +59,7 @@ A currency name containing spaces may be given either as-is or wrapped in double
 
 ### /currency set name \<currency\> \[new-name\]
 
-**Description:** Set the name of an existing currency. Requires the appropriate faction permission or `currencies.force.rename`. When the new name is omitted, it is asked for in a chat prompt, which can be exited by typing `cancel`. The coin item keeps its existing display name, both on coins already in circulation and on coins minted afterwards ([#182](https://github.com/Dans-Plugins/Currencies/issues/182)).
+**Description:** Set the name of an existing currency. Requires the appropriate faction permission or `currencies.force.rename`. When the new name is omitted, it is asked for in a chat prompt, which can be exited by typing `cancel`. If the coin item's display name was the currency's old name, it takes the new name (colour kept): coins minted or taken from the coinpurse afterwards carry it, coins held by players online are renamed at once, and other coins are renamed when their holder next joins or opens a container. A coin item with a name of its own keeps it. Coins are recognised by the currency ID stored on them, not by their name, so coins still carrying an old name keep their value ([#182](https://github.com/Dans-Plugins/Currencies/issues/182)).
 **Aliases:** `/currency rename <currency> [new-name]`
 **Permission:** `currencies.rename`
 **Usage:** `/currency set name <currency> [new-name]`
@@ -71,7 +71,7 @@ A currency name containing spaces may be given either as-is or wrapped in double
 
 ### /currency rename \<currency\> \[new-name\]
 
-**Description:** Alias for `/currency set name`. Rename an existing currency. Requires the appropriate faction permission or `currencies.force.rename`. When the new name is omitted, it is asked for in a chat prompt, which can be exited by typing `cancel`. The coin item keeps its existing display name, both on coins already in circulation and on coins minted afterwards ([#182](https://github.com/Dans-Plugins/Currencies/issues/182)).
+**Description:** Alias for `/currency set name`. Rename an existing currency. Requires the appropriate faction permission or `currencies.force.rename`. When the new name is omitted, it is asked for in a chat prompt, which can be exited by typing `cancel`. If the coin item's display name was the currency's old name, it takes the new name (colour kept): coins minted or taken from the coinpurse afterwards carry it, coins held by players online are renamed at once, and other coins are renamed when their holder next joins or opens a container. A coin item with a name of its own keeps it. Coins are recognised by the currency ID stored on them, not by their name, so coins still carrying an old name keep their value ([#182](https://github.com/Dans-Plugins/Currencies/issues/182)).
 **Permission:** `currencies.rename`
 **Usage:** `/currency rename <currency> [new-name]`
 **Example:** `/currency rename GoldCoin SilverCoin`
@@ -107,7 +107,7 @@ A currency name containing spaces may be given either as-is or wrapped in double
 
 ### /coinpurse
 
-**Description:** Open your coinpurse inventory to store coins and take them out. When it is closed, the coins left in it are saved as your balance, and items that are not coins of a currency are dropped at your feet. If your balance does not fit when it opens, the coins that do not fit are dropped at your feet. The coinpurse does not open while it is already open, or for a moment after it is closed while its contents are still being saved.
+**Description:** Open your coinpurse inventory to store coins and take them out. When it is closed, the coins left in it are saved as your balance, and only coins of a currency can be put into it; anything else that ends up in it is dropped at your feet. If your balance does not fit when it opens, the coins that do not fit are dropped at your feet. The coinpurse does not open while it is already open, or for a moment after it is closed while its contents are still being saved.
 **Aliases:** `/purse`, `/wallet`
 **Permission:** `currencies.coinpurse`
 **Usage:** `/coinpurse`

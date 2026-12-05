@@ -9,6 +9,7 @@ import dev.forkhandles.result4k.Failure
 import dev.forkhandles.result4k.Result4k
 import dev.forkhandles.result4k.mapFailure
 import dev.forkhandles.result4k.resultFrom
+import org.bukkit.inventory.ItemStack
 import java.util.concurrent.ConcurrentHashMap
 import java.util.logging.Level
 
@@ -95,14 +96,19 @@ class CurrencyService(
      * Renames currency [id] to [newName], unless another currency already holds that name (ignoring
      * case), in which case nothing is saved and the failure is a [ServiceFailureType.CONFLICT]. The
      * check and the save are made under the same lock as [create], so a rename and a creation (or
-     * two renames) cannot both take one name.
+     * two renames) cannot both take one name. [renamedItem] is given the latest stored currency and
+     * may return a new item for it (the coin renamed); null keeps the item as it is.
      */
-    fun rename(id: CurrencyId, newName: String): Result4k<Currency, ServiceFailure> = synchronized(nameLock) {
+    fun rename(
+        id: CurrencyId,
+        newName: String,
+        renamedItem: (Currency) -> ItemStack? = { null }
+    ): Result4k<Currency, ServiceFailure> = synchronized(nameLock) {
         if (currencies.any { it.id != id && it.name.equals(newName, ignoreCase = true) }) {
             val message = "There is already a currency named $newName"
             return@synchronized Failure(ServiceFailure(ServiceFailureType.CONFLICT, message, IllegalStateException(message)))
         }
-        update(id) { it.copy(name = newName) }
+        update(id) { it.copy(name = newName, item = renamedItem(it) ?: it.item) }
     }
 
     /**

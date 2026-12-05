@@ -1,6 +1,7 @@
 package com.dansplugins.currencies.command.currency.mint
 
 import com.dansplugins.currencies.Currencies
+import com.dansplugins.currencies.config.CurrenciesConfig
 import com.dansplugins.currencies.command.unquoteSafely
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
@@ -42,7 +43,7 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
         }
         val unquotedArgs = args.unquoteSafely()
         val powerCostEnabled = plugin.config.getBoolean("currencies.powerCostEnabled")
-        val powerCost = plugin.config.getDouble("currencies.powerCost")
+        val powerCost = CurrenciesConfig.powerCost(plugin.config)
         val itemCostEnabled = plugin.config.getBoolean("currencies.itemCostEnabled")
         plugin.server.scheduler.runTaskAsynchronously(plugin, guardedTask(sender) Runnable@{
             val parsedAmount = if (unquotedArgs.size > 1) unquotedArgs.last().toIntOrNull() else null

@@ -1,6 +1,7 @@
 package com.dansplugins.currencies.listener
 
 import com.dansplugins.currencies.Currencies
+import com.dansplugins.currencies.item.isCoin
 import org.bukkit.ChatColor
 import org.bukkit.entity.Player
 import org.bukkit.event.EventHandler
@@ -16,7 +17,7 @@ class PrepareItemCraftListener(private val plugin: Currencies) : Listener {
         val inventory = event.inventory
         val currencyService = plugin.services.currencyService
         inventory.contents.filterNotNull().forEach { item ->
-            if (currencyService.currencies.any { it.item.isSimilar(item) }) {
+            if (currencyService.currencies.isCoin(item)) {
                 player.sendMessage("${ChatColor.RED}You cannot use currencies when crafting.")
                 event.inventory.result = null
                 return

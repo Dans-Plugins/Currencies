@@ -3,6 +3,7 @@ package com.dansplugins.currencies.listener
 import com.dansplugins.currencies.Currencies
 import com.dansplugins.currencies.balance.Balance
 import com.dansplugins.currencies.coinpurse.CoinpurseInventoryHolder
+import com.dansplugins.currencies.item.currencyOf
 import com.dansplugins.factionsystem.player.MfPlayerId
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
@@ -86,9 +87,7 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
             val currencyService = plugin.services.currencyService
             val balanceService = plugin.services.balanceService
             val currencies = currencyService.currencies
-            val itemsByCurrency = items.groupBy { item ->
-                currencies.singleOrNull { currency -> currency.item.isSimilar(item) }
-            }
+            val itemsByCurrency = items.groupBy { item -> currencies.currencyOf(item) }
             val newBalances = itemsByCurrency.mapValues { (_, items) ->
                 items.sumOf { it.amount }
             }

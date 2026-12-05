@@ -10,6 +10,8 @@ import com.dansplugins.currencies.command.runCommandTaskSync
 import com.dansplugins.currencies.command.unquoteSafely
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
+import com.dansplugins.currencies.item.renamedCoinItem
+import com.dansplugins.currencies.listener.CoinNameRefreshListener
 import com.dansplugins.factionsystem.player.MfPlayerId
 import com.dansplugins.factionsystem.failure.ServiceFailureType.CONFLICT
 import dev.forkhandles.result4k.onFailure
@@ -24,6 +26,7 @@ import org.bukkit.conversations.ConversationFactory
 import org.bukkit.conversations.Prompt
 import org.bukkit.conversations.StringPrompt
 import org.bukkit.entity.Player
+import org.bukkit.inventory.ItemStack
 import java.util.logging.Level
 
 class CurrencySetNameCommand(private val plugin: Currencies) : CommandExecutor, TabCompleter {
@@ -117,7 +120,11 @@ class CurrencySetNameCommand(private val plugin: Currencies) : CommandExecutor, 
             }
             // Applied to the latest stored currency, so a mint saved meanwhile is neither refused nor
             // undone by the rename; the name is checked again there under the creation lock.
-            val updatedCurrency = currencyService.rename(currency.id, newName).onFailure {
+            // The coin item's display name follows the rename when it was the currency's name (#182).
+            var renamedItem: ItemStack? = null
+            val updatedCurrency = currencyService.rename(currency.id, newName) { latest ->
+                renamedCoinItem(latest, newName).also { renamedItem = it }
+            }.onFailure {
                 if (it.reason.type == CONFLICT) {
                     player.sendMessage("${RED}There is already a currency with that name.")
                     return@runCommandTaskAsync
@@ -128,6 +135,9 @@ class CurrencySetNameCommand(private val plugin: Currencies) : CommandExecutor, 
             }
             player.sendMessage("${GREEN}Currency name changed from ${currency.name} to ${updatedCurrency.name}.")
             plugin.runCommandTaskSync(player, "showing the renamed currency") {
+                if (renamedItem != null) {
+                    plugin.server.onlinePlayers.forEach { CoinNameRefreshListener.refreshPlayer(plugin, it) }
+                }
                 if (player.isOnline) player.performCommand("currency info ${currency.id.value}")
             }
         }

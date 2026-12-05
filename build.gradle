@@ -6,7 +6,7 @@ plugins {
 }
 
 group = 'com.dansplugins'
-version = '3.11.1-SNAPSHOT'
+version = '3.12.1-SNAPSHOT'
 
 def repoUsername = ""
 def repoPassword = ""
@@ -18,15 +18,34 @@ if (propertiesFile.exists()) {
     repoPassword = properties.getProperty("password")
 }
 
+// Gradle asks the repositories in order and gives up on a module at the first one that answers
+// with a server error, so an outage of a repository that never hosted a module still fails it
+// (#270). Each repository below is limited to the groups it serves. The PlaceholderAPI, jitpack,
+// mikeprimm and rpkit repositories are gone: nothing resolved from them.
 repositories {
     mavenCentral()
-    maven { url 'https://hub.spigotmc.org/nexus/content/repositories/public/' }
-    maven { url 'https://oss.sonatype.org/content/groups/public/' }
-    maven { url 'https://repo.mikeprimm.com/' }
-    maven { url 'https://repo.extendedclip.com/content/repositories/placeholderapi/' }
-    maven { url 'https://jitpack.io' }
-    maven { url 'https://repo.rpkit.com/repository/maven-public/' }
-    maven { url 'https://repo.dansplugins.com/repository/maven-public/' }
+    maven {
+        url 'https://hub.spigotmc.org/nexus/content/repositories/public/'
+        content {
+            includeGroup 'org.spigotmc'
+            includeGroup 'net.md-5'
+            includeGroup 'org.bukkit'
+        }
+    }
+    maven {
+        url 'https://oss.sonatype.org/content/groups/public/'
+        content {
+            includeGroup 'net.md-5'
+        }
+    }
+    exclusiveContent {
+        forRepository {
+            maven { url 'https://repo.dansplugins.com/repository/maven-public/' }
+        }
+        filter {
+            includeGroup 'com.dansplugins'
+        }
+    }
     flatDir {
         dirs 'lib'
     }
@@ -42,7 +61,6 @@ dependencies {
     compileOnly files('lib/medieval-factions-5.5.0.jar')
     implementation 'org.bstats:bstats-bukkit:3.0.0'
     implementation 'com.dansplugins:ponder-bukkit:2.0.0'
-    implementation 'me.clip:placeholderapi:2.11.6'
     implementation platform("dev.forkhandles:forkhandles-bom:2.2.0.0")
     implementation 'dev.forkhandles:result4k'
     implementation 'org.jooq:jooq:3.17.4'
@@ -153,6 +171,101 @@ artifacts {
 
 tasks.named('test') {
     useJUnitPlatform()
+}
+
+// Medieval Factions linkage check (scripts/check_mf_linkage.py). Currencies compiles against the
+// Medieval Factions 5.5.0 API and borrows the libraries Medieval Factions shades, so a member that
+// changed signature in a later Medieval Factions compiles and passes every unit test, then fails
+// on a live server with NoSuchMethodError (as the data class copy methods did before 3.11.1).
+// This resolves every reference the shadow jar makes into Medieval Factions against real release
+// jars, the way the JVM would. The jars are downloaded once into the Gradle user home and checked
+// against the SHA-256 below. `-PmfLinkageVersions=all` checks every listed release, or give a
+// comma-separated list; `-PskipMfLinkage` skips the check (for offline builds).
+def mfLinkageJars = [
+    '5.5.0': '2cb4b724c6fcf358290167d9b2844082091a83ee0f9fc5a78a7947cefb4ea06a',
+    '5.8.1': 'a39bfeb72e48076d11a92cfb065d5bbb86ed05968faf2b5fcc231c7e725e8a97',
+    '6.1.0': '430f8964a9600fc464e5f2f149b5dd207597500fdf013758d49ef07fa4491b9a',
+    '7.0.0': '32e0449d56ef0800f1616458159ba7f39d363d6737a48733a9b61905ce12e231',
+    '8.0.0': '5e8b3dc339673e0692bcfdaff2c9ac15a77dd6fbc3da04289f99a032ed107080',
+    '9.0.0': 'c71ae64dd9cb93c1ae875ab17ed19c6aab73e025bc5581095aba406d67799f7d',
+    '10.0.0': 'a3fa48e1cf1a2716bc3784843bdea4191d5735e3b302aec919e1c96ead3ff5dc',
+    '10.1.0': 'b4f4732851020c52faee4873e8a54a46313fe281511c08641834fa3b42f62b17',
+    '10.2.0': 'b04c3adf823a1e1699574012e7c29173393712743749b7dd6f31d8b58b6c88a2',
+    '11.0.0': '6154d028e86192d7ec7fad82da7c2750ebaab16c1665e6288b65ecd7e129352f',
+    '11.1.0': 'a3d5d448a15c3a864e90db659342782584bc3284b434ff926f21019d51e3350e',
+    '11.1.1': '0f4e238fb544077244e71b6257ac1a5a7f15e36c0269b01f0f1f8ab5ac19aa3e',
+    '11.2.0': '0eab00b56597e3aa511ed8f6d22ff82c551100ba31db9c2be65882e0bab55726',
+]
+// One release per span in which the API Currencies uses did not change (5.5 to 7.0, 8.0 to
+// 10.2, and 11.x), plus the newest. 5.5.0 is also the baseline the static/instance check uses.
+def mfLinkageDefault = ['5.5.0', '7.0.0', '10.2.0', '11.0.0', '11.2.0']
+
+def mfLinkageCacheDir = new File(gradle.gradleUserHomeDir, 'caches/currencies-mf-linkage')
+
+def mfLinkageJar = { String version ->
+    def expected = mfLinkageJars[version]
+    if (expected == null) {
+        throw new GradleException("No SHA-256 for Medieval Factions ${version} in build.gradle (mfLinkageJars)")
+    }
+    def jar = new File(mfLinkageCacheDir, "medieval-factions-${version}-all.jar")
+    def sha256 = { File f -> f.withInputStream { java.security.MessageDigest.getInstance('SHA-256').with { md -> it.eachByte(65536) { buf, n -> md.update(buf, 0, n) }; md.digest().encodeHex().toString() } } }
+    if (jar.isFile() && sha256(jar) == expected) return jar
+    mfLinkageCacheDir.mkdirs()
+    def url = "https://github.com/Dans-Plugins/Medieval-Factions/releases/download/v${version}/medieval-factions-${version}-all.jar"
+    def part = new File(mfLinkageCacheDir, jar.name + '.part')
+    try {
+        new URL(url).withInputStream { input -> part.withOutputStream { it << input } }
+    } catch (IOException e) {
+        part.delete()
+        throw new GradleException("Could not download ${url} for the Medieval Factions linkage check (${e.message}). " +
+            "Build with -PskipMfLinkage to skip the check offline.", e)
+    }
+    def actual = sha256(part)
+    if (actual != expected) {
+        part.delete()
+        throw new GradleException("${url} has SHA-256 ${actual}, not ${expected}")
+    }
+    if (!part.renameTo(jar)) {
+        throw new GradleException("Could not move ${part} to ${jar}")
+    }
+    return jar
+}
+
+tasks.register('checkMfLinkage') {
+    group = 'verification'
+    description = 'Links the shadow jar\'s Medieval Factions references against Medieval Factions release jars.'
+    dependsOn tasks.named('shadowJar')
+    onlyIf { !project.hasProperty('skipMfLinkage') }
+    def requested = project.findProperty('mfLinkageVersions')
+    def versions = requested == 'all' ? mfLinkageJars.keySet().toList() : (requested ? requested.toString().split(',')*.trim() : mfLinkageDefault)
+    inputs.file(tasks.named('shadowJar').flatMap { it.archiveFile })
+    inputs.file('scripts/check_mf_linkage.py')
+    inputs.property('versions', versions)
+    def marker = layout.buildDirectory.file('mf-linkage/ok')
+    outputs.file(marker)
+    doLast {
+        def spigotApi = configurations.compileClasspath.find { it.name.startsWith('spigot-api-') }
+        def jars = versions.collect { mfLinkageJar(it) }
+        def python = ['python3', 'python'].find { cmd ->
+            try { [cmd, '--version'].execute().waitFor() == 0 } catch (IOException ignored) { false }
+        }
+        if (python == null) {
+            throw new GradleException('The Medieval Factions linkage check needs Python 3 (python3 on PATH). Build with -PskipMfLinkage to skip it.')
+        }
+        def args = [python, '-I', file('scripts/check_mf_linkage.py').path,
+                    '--plugin', tasks.named('shadowJar').get().archiveFile.get().asFile.path,
+                    '--baseline', mfLinkageJar('5.5.0').path]
+        if (spigotApi != null) args += ['--classpath', spigotApi.path]
+        args += jars*.path
+        project.exec { commandLine args }
+        def okFile = marker.get().asFile
+        okFile.parentFile.mkdirs()
+        okFile.text = versions.join('\n') + '\n'
+    }
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('checkMfLinkage')
 }
 
 publishing {

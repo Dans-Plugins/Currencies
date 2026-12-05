@@ -5,6 +5,7 @@ import com.dansplugins.factionsystem.failure.ServiceFailureType.NOT_FOUND
 import com.dansplugins.factionsystem.failure.ServiceFailureType.RULES_VIOLATION
 import dev.forkhandles.result4k.Failure
 import io.mockk.every
+import org.bukkit.inventory.ItemStack
 
 /**
  * For a mocked [CurrencyService]: makes [CurrencyService.update] and [CurrencyService.rename] apply
@@ -25,9 +26,10 @@ fun CurrencyService.stubUpdatesThroughSave(lookup: ((CurrencyId) -> Currency?)? 
             Failure(ServiceFailure(RULES_VIOLATION, e.message ?: "Refused", e))
         }
     }
-    every { service.rename(any(), any()) } answers {
+    every { service.rename(any(), any(), any()) } answers {
         val newName = secondArg<String>()
-        service.update(currencyIdArg(firstArg())) { it.copy(name = newName) }
+        val renamedItem = thirdArg<(Currency) -> ItemStack?>()
+        service.update(currencyIdArg(firstArg())) { it.copy(name = newName, item = renamedItem(it) ?: it.item) }
     }
 }
 

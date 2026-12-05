@@ -92,7 +92,7 @@ Rename an existing currency (requires faction permission). Leaving the new name 
 /currency rename <currency> <new-name>
 ```
 
-Only the currency's name changes. The coin item keeps its existing display name, both on coins already in circulation and on coins minted afterwards ([#182](https://github.com/Dans-Plugins/Currencies/issues/182)).
+The currency's name changes. If the coin item's display name was the currency's old name, it takes the new name (colour kept): coins minted or taken from the coinpurse afterwards carry it, coins held by players online are renamed at once, and other coins are renamed when their holder next joins or opens a container. A coin item with a name of its own keeps it. Coins are recognised by the currency ID stored on them, not by their name, so coins still carrying an old name keep their value ([#182](https://github.com/Dans-Plugins/Currencies/issues/182)).
 
 ### Setting a Currency Description
 
@@ -118,7 +118,7 @@ Open your coinpurse inventory to store coins and take them out:
 /coinpurse
 ```
 
-When the coinpurse is closed, the coins left in it are saved as your balance, so coins moved in are stored and coins taken out are no longer counted. Items that are not coins of a currency are dropped at your feet when it closes. If your balance does not fit in the coinpurse when it opens, the coins that do not fit are dropped at your feet.
+When the coinpurse is closed, the coins left in it are saved as your balance, so coins moved in are stored and coins taken out are no longer counted. Only coins of a currency can be put into it, by clicking, shift-clicking, dragging or swapping; anything else that ends up in it is dropped at your feet when it closes. If your balance does not fit in the coinpurse when it opens, the coins that do not fit are dropped at your feet.
 
 ## Permissions
 

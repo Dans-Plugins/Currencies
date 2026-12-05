@@ -15,6 +15,8 @@ currencies:
   disallowSmelting: true
   disallowPlacement: true
   disallowAnvilUsage: true
+  disallowWorkstations: true
+  disallowItemUse: true
 
 # Usage reporting. When the plugin is enabled, and each time a player uses
 # one of its commands, a small event (plugin name, event name, plugin version)
