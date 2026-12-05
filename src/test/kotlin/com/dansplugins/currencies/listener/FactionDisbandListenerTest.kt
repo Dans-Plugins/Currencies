@@ -1,5 +1,6 @@
 package com.dansplugins.currencies.listener
 
+import com.dansplugins.currencies.currency.stubUpdatesThroughSave
 import com.dansplugins.currencies.Currencies
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
@@ -12,6 +13,7 @@ import dev.forkhandles.result4k.Failure
 import dev.forkhandles.result4k.Success
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
 import io.mockk.verify
 import org.bukkit.event.EventHandler
 import org.bukkit.event.EventPriority
@@ -30,6 +32,11 @@ class FactionDisbandListenerTest {
 
     private val plugin = mockk<Currencies>(relaxed = true)
     private val currencyService = plugin.services.currencyService
+
+    // Changes to a currency go through CurrencyService.update / rename; see stubUpdatesThroughSave.
+    init {
+        currencyService.stubUpdatesThroughSave({ id -> currencyService.getCurrencies(factionId).singleOrNull { it.id == id } })
+    }
     private val listener = FactionDisbandListener(plugin)
 
     private val savedCurrencies = mutableListOf<Currency>()
@@ -44,6 +51,33 @@ class FactionDisbandListenerTest {
         listener.onFactionDisband(mockk<FactionDisbandEvent>(relaxed = true) {
             every { factionId } returns id
         })
+    }
+
+    /** Fired on the main thread (a zero-power disband), the database writes go to an async task. */
+    @Test
+    fun `a disband fired on the main thread retires the currencies on an async task`() {
+        every { currencyService.getCurrencies(factionId) } returns listOf(gold)
+        every { plugin.server.isPrimaryThread } returns true
+        val task = slot<Runnable>()
+        every { plugin.server.scheduler.runTaskAsynchronously(plugin, capture(task)) } returns mockk(relaxed = true)
+
+        disband()
+
+        assertEquals(emptyList<Currency>(), savedCurrencies)
+        task.captured.run()
+        assertEquals(listOf(gold.copy(status = RETIRED)), savedCurrencies)
+    }
+
+    @Test
+    fun `an exception retiring one currency is logged and the others are still retired`() {
+        every { currencyService.getCurrencies(factionId) } returns listOf(gold, silver)
+        val error = IllegalStateException("database unavailable")
+        every { currencyService.save(match { it.id == gold.id }) } throws error
+
+        disband()
+
+        verify { plugin.logger.log(SEVERE, any<String>(), error) }
+        assertEquals(listOf(silver.copy(status = RETIRED)), savedCurrencies)
     }
 
     @Test
@@ -82,7 +116,7 @@ class FactionDisbandListenerTest {
         every { currencyService.save(match { it.id == gold.id }) } returns
             Failure(ServiceFailure(GENERAL, "database unavailable", failure))
         disband()
-        verify(exactly = 1) { plugin.logger.log(SEVERE, "Failed to save currency: database unavailable", failure) }
+        verify(exactly = 1) { plugin.logger.log(SEVERE, "Failed to retire currency Gold (gold) of disbanded faction faction: database unavailable", failure) }
         verify(exactly = 1) { currencyService.save(silver.copy(status = RETIRED)) }
     }
 

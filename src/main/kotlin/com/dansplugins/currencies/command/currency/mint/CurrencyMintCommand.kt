@@ -6,6 +6,10 @@ import com.dansplugins.currencies.command.unquoteSafely
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
 import com.dansplugins.currencies.currency.CurrencyStatus.ACTIVE
+import com.dansplugins.currencies.currency.CurrencyUpdateRefusedException
+import com.dansplugins.currencies.balance.Balance
+import com.dansplugins.factionsystem.failure.ServiceFailureType.CONFLICT
+import com.dansplugins.factionsystem.failure.ServiceFailureType.NOT_FOUND
 import com.dansplugins.currencies.permission.MfCopies
 import com.dansplugins.factionsystem.player.MfPlayer
 import com.dansplugins.factionsystem.player.MfPlayerId
@@ -20,6 +24,7 @@ import org.bukkit.command.CommandSender
 import org.bukkit.command.TabCompleter
 import org.bukkit.entity.Player
 import org.bukkit.inventory.ItemStack
+import org.bukkit.plugin.IllegalPluginAccessException
 import java.util.logging.Level.SEVERE
 
 class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, TabCompleter {
@@ -47,6 +52,12 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
             // A zero or negative amount would credit power back and lower the minted total (#225).
             if (amount < 1) {
                 sender.sendMessage("${RED}The amount must be at least 1.")
+                return@Runnable
+            }
+            // Coins beyond a full inventory are dropped as item entities: a huge amount with no
+            // item cost would flood the world with them, and could overflow the minted total.
+            if (amount > MAX_MINT_AMOUNT) {
+                sender.sendMessage("${RED}At most $MAX_MINT_AMOUNT coins can be minted at once.")
                 return@Runnable
             }
             val currencyService = plugin.services.currencyService
@@ -88,6 +99,9 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
                 }
             }
             plugin.server.scheduler.runTask(plugin, guardedTask(sender) syncTask@{
+                // A player who left while the checks above ran has had their data saved already:
+                // items taken from them now would not stick, so nothing is taken or recorded.
+                if (!sender.isOnline) return@syncTask
                 if (itemCostEnabled) {
                     if (!sender.inventory.containsAtLeast(ItemStack(currency.item.type), amount)) {
                         sender.sendMessage("${RED}You need at least $amount x ${currency.item.type.toString().lowercase().replace('_', ' ')} to mint $amount ${currency.name}")
@@ -97,6 +111,9 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
                     // while the saves run. They are handed back if either save fails (#296).
                     sender.inventory.removeItem(ItemStack(currency.item.type, amount))
                 }
+                // Counted as in flight from here, so a disable waits for the saves below rather than
+                // closing the connection pool under them.
+                plugin.mintsInFlight.begin()
                 plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
                     // Anything thrown here (such as a NoSuchMethodError from a Medieval Factions API
                     // change) counts as a failed mint, so that the items taken above are handed back.
@@ -106,16 +123,48 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
                         plugin.logger.log(SEVERE, "Failed to mint $amount ${currency.name}: $e", e)
                         sender.sendMessage("${RED}Something went wrong, so nothing was minted. Please tell a server administrator.")
                         false
+                    } finally {
+                        plugin.mintsInFlight.end()
                     }
-                    plugin.server.scheduler.runTask(plugin, Runnable {
-                        // Coins are only given once the cost and the minted total have both been saved (#296).
-                        if (recorded) {
-                            sender.giveOrDrop(ItemStack(currency.item).apply { this.amount = amount })
-                            sender.sendMessage("${GREEN}Minted $amount x ${currency.name}.")
-                        } else if (itemCostEnabled) {
-                            sender.giveOrDrop(ItemStack(currency.item.type, amount))
+                    try {
+                        plugin.server.scheduler.runTask(plugin, Runnable {
+                            // Checked here, immediately before the inventory is changed: a player who
+                            // left after the items were taken has had their data saved, and anything
+                            // put into the stale Player object would be lost.
+                            val recipient = onlinePlayer(sender)
+                            // Coins are only given once the cost and the minted total have both been saved (#296).
+                            if (recorded) {
+                                if (recipient != null) {
+                                    recipient.giveOrDrop(ItemStack(currency.item), amount)
+                                    recipient.sendMessage("${GREEN}Minted $amount x ${currency.name}.")
+                                } else {
+                                    creditToCoinpurse(sender, currency, amount)
+                                }
+                            } else if (itemCostEnabled) {
+                                if (recipient != null) {
+                                    recipient.giveOrDrop(ItemStack(currency.item.type), amount)
+                                } else {
+                                    // The mint failed and the player has gone: the raw items cannot be
+                                    // put back into saved player data, so they are dropped where the
+                                    // player was and logged for staff.
+                                    plugin.logger.severe(
+                                        "${sender.name} (${sender.uniqueId}) left before the item cost of a failed mint could be handed back; " +
+                                            "$amount x ${currency.item.type} were dropped at their last location ${sender.location}"
+                                    )
+                                    sender.dropAt(ItemStack(currency.item.type), amount, sender.location)
+                                }
+                            }
+                        })
+                    } catch (e: IllegalPluginAccessException) {
+                        // The plugin was disabled while the mint was saved, so nothing can be handed
+                        // over any more. Logged with what was owed, so staff can make it good.
+                        val owed = if (recorded) "$amount x ${currency.name} (minted and recorded)"
+                            else if (itemCostEnabled) "$amount x ${currency.item.type} (the item cost of a failed mint)"
+                            else null
+                        if (owed != null) {
+                            plugin.logger.log(SEVERE, "Could not give ${sender.name} (${sender.uniqueId}) $owed: the plugin was disabled first", e)
                         }
-                    })
+                    }
                 })
             })
         })
@@ -169,25 +218,95 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
     }
 
     /**
-     * Adds [amount] to the currency's minted total. The currency is re-read under a lock so that
-     * mints run close together each build on the version the previous one saved, rather than on a
-     * shared snapshot that the optimistic-locking check would refuse for all but the first (#296).
+     * Adds [amount] to the currency's minted total. The change goes through
+     * [com.dansplugins.currencies.currency.CurrencyService.update], which applies it to the latest
+     * stored currency and retries on a conflict, so a mint never builds on a stale copy, and a
+     * rename, description change or other mint saved at the same moment neither refuses it nor is
+     * overwritten by it (#296).
      */
-    private fun saveMintedTotal(sender: Player, currencyId: CurrencyId, amount: Int): Boolean = synchronized(mintLock) {
-        val currencyService = plugin.services.currencyService
-        val current = currencyService.getCurrency(currencyId)
-        if (current == null || current.status != ACTIVE) {
-            sender.sendMessage("${RED}That currency is no longer active.")
-            return@synchronized false
+    private fun saveMintedTotal(sender: Player, currencyId: CurrencyId, amount: Int): Boolean {
+        val result = plugin.services.currencyService.update(currencyId) { current ->
+            if (current.status != ACTIVE) throw CurrencyUpdateRefusedException("That currency is no longer active.")
+            val total = try {
+                Math.addExact(current.amount, amount)
+            } catch (e: ArithmeticException) {
+                throw CurrencyUpdateRefusedException("No more of this currency can be minted: its minted total would exceed ${Int.MAX_VALUE}.")
+            }
+            current.copy(amount = total)
         }
-        when (val result = currencyService.save(current.copy(amount = current.amount + amount))) {
+        return when (result) {
             is Success -> true
             is Failure -> {
-                sender.sendMessage("${RED}Failed to save currency.")
-                plugin.logger.log(SEVERE, "Failed to save currency: ${result.reason.message}", result.reason.cause)
+                val reason = result.reason
+                when {
+                    reason.cause is CurrencyUpdateRefusedException -> sender.sendMessage("$RED${reason.cause.message}")
+                    reason.type == NOT_FOUND -> sender.sendMessage("${RED}That currency is no longer active.")
+                    else -> {
+                        sender.sendMessage("${RED}Failed to save currency.")
+                        plugin.logger.log(SEVERE, "Failed to save currency: ${reason.message}", reason.cause)
+                    }
+                }
                 false
             }
         }
+    }
+
+    /** [player] if still online, else the same player's new Player object if they have rejoined, else null. */
+    private fun onlinePlayer(player: Player): Player? =
+        if (player.isOnline) player else plugin.server.getPlayer(player.uniqueId)?.takeIf { it.isOnline }
+
+    /**
+     * Hands minted coins to a player who left after the mint was recorded, by adding them to the
+     * player's coinpurse balance, which is stored rather than held in player data. The coinpurse is
+     * marked as saving first (on the main thread), so it cannot be opened, and filled from the old
+     * balance, until the coins are added. A coinpurse save already pending from the player's
+     * disconnect is waited for, so its total cannot overwrite the coins added here.
+     */
+    private fun creditToCoinpurse(player: Player, currency: Currency, amount: Int) {
+        val playerUuid = player.uniqueId
+        plugin.coinpurseSaves.begin(playerUuid)
+        val owed = "$amount x ${currency.name} (${currency.id.value}) minted by ${player.name} ($playerUuid), who left before they could be given"
+        try {
+            plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
+                try {
+                    plugin.coinpurseSaves.awaitOthers(playerUuid, COINPURSE_WAIT_MILLIS)
+                    if (addToBalance(MfPlayerId(playerUuid.toString()), currency.id, amount)) {
+                        plugin.logger.info("Added $owed to their coinpurse.")
+                    } else {
+                        plugin.logger.severe("Could not add $owed to their coinpurse; they are owed these coins.")
+                    }
+                } catch (e: Exception) {
+                    plugin.logger.log(SEVERE, "Could not add $owed to their coinpurse; they are owed these coins: ${e.message}", e)
+                } finally {
+                    plugin.coinpurseSaves.end(playerUuid)
+                }
+            })
+        } catch (e: Exception) {
+            plugin.coinpurseSaves.end(playerUuid)
+            plugin.logger.log(SEVERE, "Could not add $owed to their coinpurse; they are owed these coins: ${e.message}", e)
+        }
+    }
+
+    /** Adds [amount] to a stored balance, re-reading and retrying when another write landed first. */
+    private fun addToBalance(playerId: MfPlayerId, currencyId: CurrencyId, amount: Int): Boolean {
+        val balanceService = plugin.services.balanceService
+        repeat(BALANCE_ATTEMPTS) {
+            val current = balanceService.getBalance(playerId, currencyId)
+            val total = try {
+                Math.addExact(current?.balance ?: 0, amount)
+            } catch (e: ArithmeticException) {
+                return false
+            }
+            val balance = current?.copy(balance = total) ?: Balance(playerId, currencyId, balance = total)
+            when (val result = balanceService.save(balance)) {
+                is Success -> return true
+                is Failure -> if (result.reason.type != CONFLICT) {
+                    plugin.logger.log(SEVERE, "Failed to save balance: ${result.reason.message}", result.reason.cause)
+                    return false
+                }
+            }
+        }
+        return false
     }
 
     private fun refundPower(snapshot: MfPlayer, powerRequired: Double) {
@@ -212,11 +331,34 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
         }
     }
 
-    private fun Player.giveOrDrop(item: ItemStack) {
-        inventory.addItem(item).values.forEach { world.dropItem(location, it) }
+    /**
+     * Gives [amount] of [item] in stacks no larger than the item allows, dropping what does not
+     * fit, so no oversized stack is ever created in the inventory or in the world.
+     */
+    private fun Player.dropAt(item: ItemStack, amount: Int, location: org.bukkit.Location) {
+        val maxStackSize = item.type.maxStackSize.coerceAtLeast(1)
+        var remaining = amount
+        while (remaining > 0) {
+            val stackSize = minOf(remaining, maxStackSize)
+            location.world?.dropItem(location, item.clone().apply { this.amount = stackSize })
+            remaining -= stackSize
+        }
     }
 
-    private companion object {
-        val mintLock = Any()
+    private fun Player.giveOrDrop(item: ItemStack, amount: Int) {
+        val maxStackSize = item.type.maxStackSize.coerceAtLeast(1)
+        var remaining = amount
+        while (remaining > 0) {
+            val stackSize = minOf(remaining, maxStackSize)
+            inventory.addItem(item.clone().apply { this.amount = stackSize }).values.forEach { world.dropItem(location, it) }
+            remaining -= stackSize
+        }
+    }
+
+    companion object {
+        /** The most coins one `/currency mint` may make: a full inventory of 64-stacks. */
+        const val MAX_MINT_AMOUNT = 36 * 64
+        private const val COINPURSE_WAIT_MILLIS = 10_000L
+        private const val BALANCE_ATTEMPTS = 3
     }
 }

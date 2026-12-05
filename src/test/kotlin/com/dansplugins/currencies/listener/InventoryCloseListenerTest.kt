@@ -8,6 +8,7 @@ import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
 import com.dansplugins.factionsystem.faction.MfFactionId
 import com.dansplugins.factionsystem.failure.ServiceFailure
+import com.dansplugins.factionsystem.failure.ServiceFailureType.CONFLICT
 import com.dansplugins.factionsystem.failure.ServiceFailureType.GENERAL
 import com.dansplugins.factionsystem.player.MfPlayerId
 import dev.forkhandles.result4k.Failure
@@ -31,6 +32,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.util.UUID
 import java.util.logging.Level.SEVERE
+import java.util.logging.Level.WARNING
 
 class InventoryCloseListenerTest {
 
@@ -173,6 +175,54 @@ class InventoryCloseListenerTest {
         verify(exactly = 1) { balanceService.save(Balance(playerId, silver.id, balance = 2)) }
     }
 
+    /**
+     * The coinpurse holds the whole balance, so a save refused because the stored version moved on
+     * is written again over the newer version rather than the coins in it being lost.
+     */
+    @Test
+    fun `a save refused as a conflict is retried over the latest version and the coins are kept`() {
+        every { balanceService.getBalance(playerId, gold.id) } returnsMany listOf(
+            Balance(playerId, gold.id, version = 1, balance = 9),
+            Balance(playerId, gold.id, version = 2, balance = 9)
+        )
+        every { balanceService.save(match { it.currencyId == gold.id && it.version == 1 }) } returns
+            Failure(ServiceFailure(CONFLICT, "Invalid version: 1", RuntimeException("Invalid version: 1")))
+        every { balanceService.save(match { it.currencyId == gold.id && it.version == 2 }) } answers { Success(firstArg()) }
+        val messages = mutableListOf<String>()
+        every { player.sendMessage(capture(messages)) } returns Unit
+
+        close(coinpurse(), listOf(coin(goldItem, 3)))
+
+        assertEquals(emptyList<String>(), messages)
+        verify(exactly = 1) { balanceService.save(Balance(playerId, gold.id, version = 2, balance = 3)) }
+    }
+
+    @Test
+    fun `a save that keeps conflicting is given up after a few attempts and the lost coins are logged`() {
+        every { balanceService.getBalance(playerId, gold.id) } returns Balance(playerId, gold.id, version = 1, balance = 9)
+        val conflict = RuntimeException("Invalid version: 1")
+        every { balanceService.save(match { it.currencyId == gold.id }) } returns
+            Failure(ServiceFailure(CONFLICT, "Invalid version: 1", conflict))
+        val logged = mutableListOf<String>()
+        every { plugin.logger.log(SEVERE, capture(logged), any<Throwable>()) } returns Unit
+
+        close(coinpurse(), listOf(coin(goldItem, 3)))
+
+        verify(exactly = 3) { balanceService.save(match { it.currencyId == gold.id }) }
+        assertTrue(logged.single().contains("held 3 Gold (gold), which were not saved"), logged.single())
+        assertTrue(logged.single().contains(playerUuid.toString()), logged.single())
+    }
+
+    @Test
+    fun `a failure other than a conflict is not retried`() {
+        every { balanceService.save(match { it.currencyId == gold.id }) } returns
+            Failure(ServiceFailure(GENERAL, "database unavailable", RuntimeException("database unavailable")))
+
+        close(coinpurse(), listOf(coin(goldItem, 1)))
+
+        verify(exactly = 1) { balanceService.save(match { it.currencyId == gold.id }) }
+    }
+
     @Test
     fun `the player is marked as saving until the balances are saved`() {
         var savingDuringSave = false
@@ -215,6 +265,66 @@ class InventoryCloseListenerTest {
         close(coinpurse(), listOf(coin(goldItem, 1)))
         assertEquals(listOf("${RED}Failed to save your coinpurse. The error has been logged for the server staff."), messages)
         verify { plugin.logger.log(SEVERE, any<String>(), error) }
+        assertFalse(coinpurseSaves.isSaving(playerUuid))
+    }
+
+    /**
+     * Live-tested: coins put into a coinpurse were committed to the database on close while the
+     * inventory reached disk only at the next player-data save, so a crash in between gave them
+     * back. The player's data is now written right after the balances are committed.
+     */
+    @Test
+    fun `the player's data is saved on the main thread after the balances are committed`() {
+        every { player.isOnline } returns true
+        val order = mutableListOf<String>()
+        every { balanceService.save(any()) } answers { order += "balance"; Success(firstArg()) }
+        every { player.saveData() } answers { order += "playerdata" }
+
+        close(coinpurse(), listOf(coin(goldItem, 7)))
+
+        assertEquals(listOf("balance", "balance", "playerdata"), order)
+    }
+
+    @Test
+    fun `the player's data is not saved for a player who has left, whose data was saved on quit`() {
+        every { player.isOnline } returns false
+
+        close(coinpurse(), listOf(coin(goldItem, 7)))
+
+        verify(exactly = 0) { player.saveData() }
+    }
+
+    @Test
+    fun `a failure to save the player's data is logged and does not undo the balance`() {
+        every { player.isOnline } returns true
+        every { player.saveData() } throws IllegalStateException("disk full")
+
+        close(coinpurse(), listOf(coin(goldItem, 7)))
+
+        assertEquals(Balance(playerId, gold.id, balance = 7), savedBalances.first())
+        verify { plugin.logger.log(WARNING, any<String>(), any<IllegalStateException>()) }
+    }
+
+    /**
+     * Live-tested: at shutdown Bukkit no longer passes this listener the close event, so
+     * Currencies.onDisable reads each open coinpurse and saves it through saveNow, in place.
+     */
+    @Test
+    fun `saveNow saves the given coinpurse contents in place and clears the pending save`() {
+        val dirt = mockk<ItemStack>(relaxed = true) {
+            every { amount } returns 1
+            every { clone() } returns this
+        }
+
+        listener.saveNow(player, listOf(coin(goldItem, 3), coin(silverItem, 1), dirt))
+
+        verify(exactly = 0) { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
+        verify(exactly = 0) { plugin.server.scheduler.runTask(plugin, any<Runnable>()) }
+        verify(exactly = 1) { world.dropItem(location, dirt) }
+        assertEquals(
+            setOf(Balance(playerId, gold.id, balance = 3), Balance(playerId, silver.id, balance = 1)),
+            savedBalances.toSet()
+        )
         assertFalse(coinpurseSaves.isSaving(playerUuid))
     }
 

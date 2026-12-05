@@ -113,7 +113,7 @@ class CurrencySetDescriptionCommand(private val plugin: Currencies) : CommandExe
                 player.sendMessage("${ChatColor.RED}Your role in this faction does not give you permission to change the description of this currency.")
                 return@runCommandTaskAsync
             }
-            currencyService.save(currency.copy(description = description)).onFailure {
+            currencyService.update(currency.id) { it.copy(description = description) }.onFailure {
                 player.sendMessage("${ChatColor.RED}Failed to save currency.")
                 plugin.logger.log(Level.SEVERE, "Failed to save currency: ${it.reason.message}", it.reason.cause)
                 return@runCommandTaskAsync

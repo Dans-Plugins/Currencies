@@ -4,7 +4,7 @@ import com.dansplugins.currencies.balance.BalanceService
 import com.dansplugins.currencies.balance.JooqBalanceRepository
 import com.dansplugins.currencies.coinpurse.CoinpurseInventoryHolder
 import com.dansplugins.currencies.coinpurse.CoinpurseSaves
-import com.dansplugins.currencies.coinpurse.hasCoinpurseOpen
+import com.dansplugins.currencies.coinpurse.topInventoryOf
 import com.dansplugins.currencies.command.coinpurse.CoinpurseCommand
 import com.dansplugins.currencies.command.currency.CurrencyCommand
 import com.dansplugins.currencies.compat.MedievalFactionsCompatibility
@@ -15,6 +15,7 @@ import com.dansplugins.currencies.listener.*
 import com.dansplugins.currencies.permission.CurrenciesFactionPermissions
 import com.dansplugins.currencies.permission.CurrencyPermissionRepair
 import com.dansplugins.currencies.permission.MfCopies
+import com.dansplugins.currencies.persistence.WritesInFlight
 import com.dansplugins.currencies.service.Services
 import com.dansplugins.currencies.trace.TraceClient
 import com.dansplugins.currencies.trace.TraceReportingCommand
@@ -56,6 +57,12 @@ class Currencies : JavaPlugin() {
     /** Players whose closed coinpurse is still being saved; see [CoinpurseSaves]. */
     val coinpurseSaves = CoinpurseSaves()
 
+    /** Saves open coinpurses while disabling, when Bukkit no longer passes it events; see [closeOpenCoinpurses]. */
+    private var inventoryCloseListener: InventoryCloseListener? = null
+
+    /** `/currency mint` saves still running; waited for while disabling, see [awaitPendingWrites]. */
+    val mintsInFlight = WritesInFlight()
+
     // A no-op until the config has been read, so a command arriving before
     // onEnable() finishes has something safe to report to.
     private var trace: TraceClient = TraceClient.disabled()
@@ -90,9 +97,58 @@ class Currencies : JavaPlugin() {
 
         CurrenciesConfig.problems(config).forEach { logger.warning("config.yml: $it") }
 
+        // Checked before any connection is made, so a typo is reported as such rather than as a
+        // generic failure (or an IllegalArgumentException from deep inside jOOQ) later on.
+        val jdbcUrl: String
+        val dialect: SQLDialect?
+        try {
+            jdbcUrl = validateJdbcUrl(config.getString("database.url"))
+            dialect = parseDialect(config.getString("database.dialect"))
+        } catch (e: IllegalArgumentException) {
+            logger.severe("Currencies has been disabled: ${e.message} No currency or balance data was changed.")
+            isEnabled = false
+            return
+        }
+
+        val dataSource = try {
+            openDataSource(jdbcUrl)
+        } catch (e: Throwable) {
+            // Hikari fails fast: an unreachable database, wrong credentials or a malformed URL
+            // throws here. Said plainly, rather than left to Bukkit's generic "Error occurred
+            // while enabling" with nothing about what to fix.
+            logger.log(
+                SEVERE,
+                "Currencies could not connect to its database (database.url in config.yml), so it has been disabled. " +
+                    "No currency or balance data was changed. Cause: ${e.message}",
+                e
+            )
+            isEnabled = false
+            return
+        }
+        this.dataSource = dataSource
+        try {
+            initialize(dataSource, dialect)
+        } catch (e: LinkageError) {
+            // NoSuchMethodError, NoClassDefFoundError and the like: a Medieval Factions API this
+            // build of Currencies was linked against is not in the running Medieval Factions.
+            logger.log(SEVERE, linkageFailureMessage(e), e)
+            closeDataSource()
+            isEnabled = false
+        } catch (e: Throwable) {
+            // Throwable, not Exception: any other Error must be reported and cleaned up the same way.
+            // The database is shared with Medieval Factions. A pool left open past a failed
+            // enable is a connection nobody closes, which keeps that database from closing
+            // cleanly at shutdown — so the pool goes with the failure, before the plugin does.
+            logger.log(SEVERE, "Currencies could not be enabled, so it has been disabled: ${e.message}", e)
+            closeDataSource()
+            isEnabled = false
+        }
+    }
+
+    private fun openDataSource(jdbcUrl: String): HikariDataSource {
         Class.forName("org.h2.Driver")
         val hikariConfig = HikariConfig()
-        hikariConfig.jdbcUrl = hardenJdbcUrl(config.getString("database.url") ?: "")
+        hikariConfig.jdbcUrl = hardenJdbcUrl(jdbcUrl)
         val databaseUsername = config.getString("database.username")
         if (databaseUsername != null) {
             hikariConfig.username = databaseUsername
@@ -101,24 +157,7 @@ class Currencies : JavaPlugin() {
         if (databasePassword != null) {
             hikariConfig.password = databasePassword
         }
-        val dataSource = HikariDataSource(hikariConfig)
-        this.dataSource = dataSource
-        try {
-            initialize(dataSource)
-        } catch (e: Exception) {
-            // The database is shared with Medieval Factions. A pool left open past a failed
-            // enable is a connection nobody closes, which keeps that database from closing
-            // cleanly at shutdown — so the pool goes with the failure, before the plugin does.
-            logger.log(SEVERE, "Currencies could not be enabled: ${e.message}", e)
-            closeDataSource()
-            isEnabled = false
-        } catch (e: LinkageError) {
-            // NoSuchMethodError, NoClassDefFoundError and the like: a Medieval Factions API this
-            // build of Currencies was linked against is not in the running Medieval Factions.
-            logger.log(SEVERE, linkageFailureMessage(e), e)
-            closeDataSource()
-            isEnabled = false
-        }
+        return HikariDataSource(hikariConfig)
     }
 
     /**
@@ -142,24 +181,30 @@ class Currencies : JavaPlugin() {
         super.saveConfig()
     }
 
-    private fun initialize(dataSource: HikariDataSource) {
+    private fun initialize(dataSource: HikariDataSource, dialect: SQLDialect?) {
         val oldClassLoader = Thread.currentThread().contextClassLoader
         Thread.currentThread().contextClassLoader = classLoader
-        val flyway = Flyway.configure()
-            .dataSource(dataSource)
-            .locations("classpath:com/dansplugins/currencies/db/migration")
-            .table("currencies_schema_history")
-            .baselineOnMigrate(true)
-            .baselineVersion("0")
-            .validateOnMigrate(false)
-            .load()
-        flyway.migrate()
-        Thread.currentThread().contextClassLoader = oldClassLoader
+        try {
+            val flyway = Flyway.configure()
+                .dataSource(dataSource)
+                .locations("classpath:com/dansplugins/currencies/db/migration")
+                .table("currencies_schema_history")
+                .baselineOnMigrate(true)
+                .baselineVersion("0")
+                .validateOnMigrate(false)
+                .load()
+            flyway.migrate()
+        } catch (e: Exception) {
+            throw IllegalStateException("the database migration failed: ${e.message}", e)
+        } finally {
+            // Restored even when the migration fails: the server thread's context classloader
+            // would otherwise stay pointed at this plugin's after it is disabled.
+            Thread.currentThread().contextClassLoader = oldClassLoader
+        }
 
         System.setProperty("org.jooq.no-logo", "true")
         System.setProperty("org.jooq.no-tips", "true")
 
-        val dialect = config.getString("database.dialect")?.let(SQLDialect::valueOf)
         val jooqSettings = Settings().withRenderSchema(false)
         val dsl = DSL.using(
             dataSource,
@@ -234,7 +279,7 @@ class Currencies : JavaPlugin() {
             FactionCreateListener(this),
             FactionDisbandListener(this),
             InventoryClickListener(this),
-            InventoryCloseListener(this),
+            InventoryCloseListener(this).also { inventoryCloseListener = it },
             InventoryDragListener(this),
             InventoryMoveItemListener(this),
             PrepareAnvilListener(this),
@@ -248,22 +293,44 @@ class Currencies : JavaPlugin() {
     override fun onDisable() {
         trace.close()
         closeOpenCoinpurses()
+        awaitPendingWrites()
         closeDataSource()
     }
 
     /**
-     * Closes every coinpurse still open, so its contents are saved (synchronously, since no task
-     * can be scheduled while disabling) before the connection pool goes. Otherwise coins taken out
-     * of an open coinpurse would be kept while the stored balance still counted them.
+     * Waits (for a bounded time) for coinpurse and mint saves still running on async threads, so
+     * that the connection pool is not closed under them: a coinpurse save cut off there loses the
+     * coins it held, and a mint loses its minted total.
+     */
+    private fun awaitPendingWrites() {
+        if (dataSource == null) return
+        if (!coinpurseSaves.awaitIdle(PENDING_WRITE_TIMEOUT_MILLIS)) {
+            logger.severe("A coinpurse save was still running after ${PENDING_WRITE_TIMEOUT_MILLIS / 1000}s; closing the database anyway.")
+        }
+        if (!mintsInFlight.awaitIdle(PENDING_WRITE_TIMEOUT_MILLIS)) {
+            logger.severe("A /currency mint was still being saved after ${PENDING_WRITE_TIMEOUT_MILLIS / 1000}s; closing the database anyway.")
+        }
+    }
+
+    /**
+     * Saves every coinpurse still open, synchronously, before the connection pool goes, and then
+     * closes it. Bukkit skips the event handlers of a plugin that is disabling (isEnabled is false
+     * before onDisable runs), so closing the inventory alone never reached [InventoryCloseListener]:
+     * coins put into a coinpurse left open at shutdown were lost and coins taken out were kept
+     * while the stored balance still counted them. The contents are read here instead.
      */
     private fun closeOpenCoinpurses() {
         if (dataSource == null) return
-        try {
-            server.onlinePlayers
-                .filter { hasCoinpurseOpen(it) }
-                .forEach { it.closeInventory() }
-        } catch (e: Exception) {
-            logger.log(SEVERE, "Failed to close open coinpurses: ${e.message}", e)
+        val listener = inventoryCloseListener ?: return
+        server.onlinePlayers.forEach { player ->
+            try {
+                val coinpurse = topInventoryOf(player)?.takeIf { it.holder is CoinpurseInventoryHolder } ?: return@forEach
+                val items = coinpurse.contents.filterNotNull().map { it.clone() }
+                listener.saveNow(player, items)
+                player.closeInventory()
+            } catch (e: Exception) {
+                logger.log(SEVERE, "Failed to save the open coinpurse of ${player.name} (${player.uniqueId}): ${e.message}", e)
+            }
         }
     }
 
@@ -285,6 +352,7 @@ class Currencies : JavaPlugin() {
     }
 
     companion object {
+        private const val PENDING_WRITE_TIMEOUT_MILLIS = 10_000L
         const val MEDIEVAL_FACTIONS_PLUGIN_NAME = "MedievalFactions"
 
         private const val H2_PREFIX = "jdbc:h2:"
@@ -300,6 +368,38 @@ class Currencies : JavaPlugin() {
          * setting together with `AUTO_SERVER=TRUE` (50100) — which the default URL uses so the
          * file can be shared — so such a URL, like every non-H2 URL, is returned unchanged.
          */
+        /** The `database.dialect` values that match a JDBC driver the plugin ships. */
+        val SUPPORTED_DIALECTS = listOf(SQLDialect.H2, SQLDialect.MARIADB, SQLDialect.MYSQL)
+
+        /**
+         * Reads `database.dialect`, ignoring case. Absent or blank keeps the old behaviour (jOOQ's
+         * default dialect). Anything that is not a jOOQ dialect is refused with a message naming the
+         * values to use, instead of the bare `IllegalArgumentException` `SQLDialect.valueOf` threw.
+         */
+        fun parseDialect(raw: String?): SQLDialect? {
+            if (raw.isNullOrBlank()) return null
+            val name = raw.trim()
+            return SQLDialect.values().firstOrNull { it.name.equals(name, ignoreCase = true) }
+                ?: throw IllegalArgumentException(
+                    "database.dialect in config.yml is '$name', which is not a database dialect. " +
+                        "Use one of: ${SUPPORTED_DIALECTS.joinToString { it.name }} (H2 for the default database)."
+                )
+        }
+
+        /** Checks that `database.url` is set and is a JDBC URL, and returns it trimmed. */
+        fun validateJdbcUrl(raw: String?): String {
+            val url = raw?.trim().orEmpty()
+            require(url.isNotEmpty()) {
+                "database.url in config.yml is empty. Set it to the database Medieval Factions uses " +
+                    "(the default is 'jdbc:h2:./medieval_factions_db;AUTO_SERVER=true;MODE=MYSQL;DATABASE_TO_UPPER=false')."
+            }
+            require(url.startsWith("jdbc:", ignoreCase = true)) {
+                "database.url in config.yml is '$url', which is not a JDBC URL; it must start with 'jdbc:' " +
+                    "(for example jdbc:h2:... or jdbc:mariadb://...)."
+            }
+            return url
+        }
+
         fun hardenJdbcUrl(url: String): String {
             if (!url.startsWith(H2_PREFIX, ignoreCase = true)) return url
             if (url.contains(CLOSE_ON_EXIT_SETTING, ignoreCase = true)) return url

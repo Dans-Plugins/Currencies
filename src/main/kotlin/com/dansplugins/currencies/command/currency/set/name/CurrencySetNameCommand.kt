@@ -13,6 +13,7 @@ import com.dansplugins.currencies.currency.CurrencyId
 import com.dansplugins.currencies.item.renamedCoinItem
 import com.dansplugins.currencies.listener.CoinNameRefreshListener
 import com.dansplugins.factionsystem.player.MfPlayerId
+import com.dansplugins.factionsystem.failure.ServiceFailureType.CONFLICT
 import dev.forkhandles.result4k.onFailure
 import org.bukkit.ChatColor.GREEN
 import org.bukkit.ChatColor.RED
@@ -25,6 +26,7 @@ import org.bukkit.conversations.ConversationFactory
 import org.bukkit.conversations.Prompt
 import org.bukkit.conversations.StringPrompt
 import org.bukkit.entity.Player
+import org.bukkit.inventory.ItemStack
 import java.util.logging.Level
 
 class CurrencySetNameCommand(private val plugin: Currencies) : CommandExecutor, TabCompleter {
@@ -116,9 +118,17 @@ class CurrencySetNameCommand(private val plugin: Currencies) : CommandExecutor, 
                 player.sendMessage("${RED}Your role in this faction does not give you permission to change the name of this currency.")
                 return@runCommandTaskAsync
             }
+            // Applied to the latest stored currency, so a mint saved meanwhile is neither refused nor
+            // undone by the rename; the name is checked again there under the creation lock.
             // The coin item's display name follows the rename when it was the currency's name (#182).
-            val renamedItem = renamedCoinItem(currency, newName)
-            val updatedCurrency = currencyService.save(currency.copy(name = newName, item = renamedItem ?: currency.item)).onFailure {
+            var renamedItem: ItemStack? = null
+            val updatedCurrency = currencyService.rename(currency.id, newName) { latest ->
+                renamedCoinItem(latest, newName).also { renamedItem = it }
+            }.onFailure {
+                if (it.reason.type == CONFLICT) {
+                    player.sendMessage("${RED}There is already a currency with that name.")
+                    return@runCommandTaskAsync
+                }
                 player.sendMessage("${RED}Failed to save currency.")
                 plugin.logger.log(Level.SEVERE, "Failed to save currency: ${it.reason.message}", it.reason.cause)
                 return@runCommandTaskAsync
