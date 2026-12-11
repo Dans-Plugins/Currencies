@@ -120,6 +120,8 @@ Open your coinpurse inventory to store coins and take them out:
 
 When the coinpurse is closed, the coins left in it are saved as your balance, so coins moved in are stored and coins taken out are no longer counted. Only coins of a currency can be put into it, by clicking, shift-clicking, dragging or swapping; anything else that ends up in it is dropped at your feet when it closes. If your balance does not fit in the coinpurse when it opens, the coins that do not fit are dropped at your feet.
 
+While the coinpurse is open, it is saved about a second after each change, so if the server crashes, at most the coins moved in the last moment are affected. If a save fails, you are told once. If you close the coinpurse and open it again straight away, you may see "Your coinpurse is still being saved. Try again in a moment." Wait a moment and run `/coinpurse` again. While a save is pending, `/currency balance` may show a note that your balances may be a moment out of date.
+
 ## Permissions
 
 | Permission | Default | Description |

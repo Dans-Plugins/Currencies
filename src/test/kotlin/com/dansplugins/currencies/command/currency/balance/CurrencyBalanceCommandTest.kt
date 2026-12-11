@@ -115,6 +115,30 @@ class CurrencyBalanceCommandTest {
     }
 
     @Test
+    fun `a note follows the balances while the coinpurse is still being saved`() {
+        val sender = player(permitted = true)
+        every { plugin.coinpurseSaves.isSaving(sender.uniqueId) } returns true
+        assertEquals(
+            listOf(
+                "${AQUA}=== Coinpurse Contents ===",
+                "${GRAY}Gold: 0",
+                "${GRAY}Your coinpurse is still being saved; these balances may be a moment out of date."
+            ),
+            balanceReportFor(sender, listOf(gold), emptyList())
+        )
+    }
+
+    @Test
+    fun `no note is shown when no save is pending`() {
+        val sender = player(permitted = true)
+        every { plugin.coinpurseSaves.isSaving(sender.uniqueId) } returns false
+        assertEquals(
+            listOf("${AQUA}=== Coinpurse Contents ===", "${GRAY}Gold: 0"),
+            balanceReportFor(sender, listOf(gold), emptyList())
+        )
+    }
+
+    @Test
     fun `an unexpected error is reported in red and logged instead of escaping the task`() {
         val sender = player(permitted = true)
         val error = IllegalStateException("database unavailable")
