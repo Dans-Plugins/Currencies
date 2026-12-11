@@ -95,6 +95,23 @@ test is swapped back in, so the rest of the commands are still exercised; `--see
 off. `SMOKE_POWER_COST=false` turns `currencies.powerCostEnabled` off for every boot, which lets the
 coin, coinpurse and balance checks run when the power deduction in `/currency mint` is broken.
 
+`--suite adversarial` runs a different scenario set (`scripts/smoke/adversarial.js`) that hunts for
+the ways a real server loses or duplicates coins: same-name creates and renames sent in the same
+tick, mint spam, the coinpurse opened while minting and renaming, counterfeits (a nugget named like
+the coin, by `/give` and by a real anvil), the crafting table, the crafter block, a hopper into a
+furnace, placing a coin block, number-key and offhand swaps into the coinpurse, kicking or losing a
+member who holds a balance, disbanding a faction whose currency has balances, disconnecting with the
+coinpurse open, quitting straight after `/currency mint`, `/stop` with coinpurses open, and SIGKILL
+right after coins go into or out of the coinpurse (also one kept open across a save) and in the
+middle of mints. After every scenario it checks that coins are conserved: coins in inventories + on the ground + coinpurse balances must
+equal each currency's minted total, and the report has a table of every check. It runs with the power
+cost off (`SMOKE_POWER_COST=true` turns it back on) and takes about 25 minutes.
+
+    scripts/smoke/run.sh --suite adversarial --jar path.jar
+    MC_VERSION=1.19.4 scripts/smoke/run.sh --suite adversarial --jar path.jar   # the crafter step is skipped
+
+Test servers start with `TRACE_USAGE_REPORTING=off`, so runs send no usage reports.
+
 ## Questions
 
 Ask in the [Discord server](https://discord.gg/xXtuAQ2).
