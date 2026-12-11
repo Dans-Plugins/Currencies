@@ -102,8 +102,8 @@ the coin, by `/give` and by a real anvil), the crafting table, the crafter block
 furnace, placing a coin block, number-key and offhand swaps into the coinpurse, kicking or losing a
 member who holds a balance, disbanding a faction whose currency has balances, disconnecting with the
 coinpurse open, quitting straight after `/currency mint`, `/stop` with coinpurses open, and SIGKILL
-right after coins go into or out of the coinpurse and in the middle of mints. After every scenario
-it checks that coins are conserved: coins in inventories + on the ground + coinpurse balances must
+right after coins go into or out of the coinpurse (also one kept open across a save) and in the
+middle of mints. After every scenario it checks that coins are conserved: coins in inventories + on the ground + coinpurse balances must
 equal each currency's minted total, and the report has a table of every check. It runs with the power
 cost off (`SMOKE_POWER_COST=true` turns it back on) and takes about 25 minutes.
 

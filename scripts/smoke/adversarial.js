@@ -14,10 +14,12 @@
 //   adv-members           a member holding a balance is kicked, rejoins and leaves; a sole member
 //                         leaves a faction that owns a currency (which disbands it)
 //   adv-disconnect        disconnecting with the coinpurse open (and coins on the cursor); quitting
-//                         straight after /currency mint
+//                         straight after /currency mint; moving coins in and out of the coinpurse and
+//                         quitting + rejoining inside the 1 s delayed sync save (no loss, no duplication)
 //   adv-stop-open         /stop while two coinpurses are open            (then a restart)
 //   adv-kill-deposit      coins put into the coinpurse, then SIGKILL       (then a restart)
 //   adv-kill-withdraw     coins taken out of the coinpurse, then SIGKILL   (then a restart)
+//   adv-kill-open         coins taken out of a coinpurse kept open, save-all, then SIGKILL (then a restart)
 //   adv-kill-storm        mints and coinpurse cycles from two players, SIGKILL mid-flight
 //   adv-verify            after each restart: startup is clean (no H2 corruption) and coins are conserved
 //   adv-disband           disbanding a faction whose currency has outstanding balances (by its owner
@@ -128,6 +130,19 @@ async function say (who, command, expect, ms = 10000) {
     await sleep(100)
   }
   return { matched: false, lines: bot.log.slice(start), raw: bot.raw.slice(rawStart) }
+}
+
+// `/currency list` shows 10 currencies a page; this reads pages until `expect` matches or the pages run out.
+const LIST_MAX_PAGES = 10
+async function sayAllPages (who, command, expect, ms = 6000) {
+  let all = []
+  for (let page = 1; page <= LIST_MAX_PAGES; page++) {
+    const { matched, lines } = await say(who, `${command} ${page}`, new RegExp(`${expect.source}|Invalid page|Next page|no currencies`, 'i'), ms)
+    all = all.concat(lines)
+    if (lines.some(l => expect.test(l))) return { matched: true, lines: all }
+    if (!matched || lines.some(l => /Invalid page|no currencies/i.test(l))) break
+  }
+  return { matched: false, lines: all }
 }
 
 // Sends a command without waiting, bypassing the spacing `say` keeps, for races and spam.
@@ -266,6 +281,19 @@ async function balances (who) {
     if (m) out[m[1].toLowerCase()] = (out[m[1].toLowerCase()] || 0) + Number(m[2])
   }
   return out
+}
+
+// Re-reads a balance every ~500 ms until it equals `expected` or `timeoutMs` runs out, and returns the last
+// value read. The coinpurse close save is async, so a fixed sleep can read too early under load. Only for
+// exact-value checks after a close; never after a crash or kill, which must read the restarted state as-is.
+async function balanceSettles (who, key, expected, timeoutMs = 6000) {
+  const end = Date.now() + timeoutMs
+  let v = (await balances(who))[key]
+  while (v !== expected && Date.now() < end) {
+    await sleep(500)
+    v = (await balances(who))[key]
+  }
+  return v
 }
 
 // /currency info. The rename/description buttons carry the currency id, but are only shown to a
@@ -723,7 +751,7 @@ async function phaseItems () {
     if (renamedCoin) await moveSome(bots.alice, renamedCoin.slot, emptyTopSlot(w), 1)
     if (w) bots.alice.closeWindow(w)
     await sleep(2000); await collectGround()
-    const b1 = (await balances('alice')).doubloon
+    const b1 = await balanceSettles('alice', 'doubloon', b0 + 1)
     return { pass: c1 === c0 && b1 === b0 + 1, detail: `anvil renamed a coin to "Fake"; coins ${c0} -> ${c1}; depositing it moved the balance ${b0} -> ${b1} (counted as a coin: ${b1 === b0 + 1})`, data: { renamed: true, counted: b1 === b0 + 1 } }
   })
   await check('items.anvil-forge', { actor: NAMES.alice, command: '(anvil) name a raw nugget "Doubloon", deposit it' }, async () => {
@@ -1019,7 +1047,7 @@ async function phaseMembers () {
     if (!w) return { pass: false, detail: 'coinpurse did not open' }
     await deposit('mia', w, dbl, 5)
     bots.mia.closeWindow(w); await sleep(1500)
-    const b = await balances('mia')
+    const b = { doubloon: await balanceSettles('mia', 'doubloon', 5) }
     const carrying = await coinsOf('mia', dbl)
     return { pass: b.doubloon === 5 && carrying === n - 5, detail: `Mia got ${n}; balance ${b.doubloon}, carrying ${carrying}` }
   })
@@ -1031,7 +1059,7 @@ async function phaseMembers () {
     const inPurse = purseCount(w, dbl)
     await withdraw('mia', w, dbl, 2)
     bots.mia.closeWindow(w); await sleep(1500)
-    const b2 = await balances('mia')
+    const b2 = { doubloon: await balanceSettles('mia', 'doubloon', 3) }
     return { pass: b.doubloon === 5 && inPurse === 5 && b2.doubloon === 3, detail: `balance after kick ${b.doubloon}, purse showed ${inPurse}, after withdrawing 2: ${b2.doubloon}` }
   })
   await give('mia', 'gold_nugget', 1)
@@ -1104,6 +1132,37 @@ async function phaseDisconnect () {
     return { pass: bad.length === 0, detail: attempts.map(a => `${a.delay}ms: raw -${a.rawSpent}, coins +${a.coinsGained}${a.toPurse ? ` (${a.toPurse} to the coinpurse)` : ''}, minted +${a.mintedAdded}`).join('; '), data: attempts }
   })
   await invariant('quit-after-mint')
+
+  // 3. Move coins between the coinpurse and the inventory, quit within ~200 ms (before the 1 s delayed
+  // sync save) and rejoin at once. The delayed save must be skipped for the stale session and the
+  // close-on-quit save must cover the change: inventory coins + balance stay equal, nothing doubles.
+  await check('lifecycle.quit-inside-sync-window', { actor: NAMES.alice, command: '/coinpurse, withdraw 2, deposit 1, quit within 200 ms, rejoin at once' }, async () => {
+    const rounds = []
+    for (const delay of [50, 200]) {
+      const w = await openWindow('alice', '/coinpurse')
+      if (!w) return { pass: false, detail: 'coinpurse did not open' }
+      const purse0 = purseCount(w, dbl)
+      if (purse0 < 3) return { pass: false, detail: `purse held only ${purse0} Doubloon, need 3` }
+      const inv0 = await coinsOf('alice', dbl)
+      const total0 = inv0 + purse0
+      await withdraw('alice', w, dbl, 2)
+      await deposit('alice', w, dbl, 1)
+      await sleep(delay)
+      bots.alice.quit()
+      await waitFor(async () => bots.alice.gone, 8000)
+      await sleep(150)
+      await connect('alice')
+      await sleep(2500)
+      const purse1 = await balanceSettles('alice', 'doubloon', purse0 - 1)
+      await sleep(1500) // past the 1 s delayed save, which must not touch the new session's data
+      const purse2 = (await balances('alice')).doubloon
+      const inv1 = await coinsOf('alice', dbl)
+      rounds.push({ delay, before: total0, after: inv1 + purse2, inv0, purse0, inv1, purse1, purse2 })
+    }
+    const bad = rounds.filter(r => r.after !== r.before || r.purse2 !== r.purse0 - 1)
+    return { pass: bad.length === 0, detail: rounds.map(r => `${r.delay}ms: inv ${r.inv0}->${r.inv1}, purse ${r.purse0}->${r.purse2}, total ${r.before}->${r.after}`).join('; '), data: rounds }
+  })
+  await invariant('quit-inside-sync-window')
 }
 
 async function phaseStopOpen () {
@@ -1164,6 +1223,28 @@ async function phaseKillWithdraw () {
   await hardKill('kill-withdraw')
 }
 
+// Coins taken out of a coinpurse that is still OPEN when player data is saved (as an autosave does)
+// and the server is then killed. Up to 3.13.0 the balance was only written on close, so the coins
+// ended up both in the saved inventory and in the balance. The fix saves an open coinpurse about
+// 1 second (20 ticks) after a change, so the wait before `save-all` must stay longer than that delay.
+const OPEN_SAVE_SETTLE_MS = 2500
+async function phaseKillOpen () {
+  const dbl = id('Doubloon')
+  await check('lifecycle.kill-open.prepare', { actor: NAMES.alice, command: '/coinpurse (withdraw 5), keep it open, save-all, SIGKILL' }, async () => {
+    const b0 = (await balances('alice')).doubloon
+    const w = await openWindow('alice', '/coinpurse')
+    if (!w) return { pass: false, detail: 'coinpurse did not open' }
+    const moved = await withdraw('alice', w, dbl, 5)
+    await sleep(OPEN_SAVE_SETTLE_MS)
+    await rc('save-all')
+    await sleep(2500)
+    state.notes.killOpen = { moved, b0 }
+    saveState()
+    return { pass: moved > 0, detail: `withdrew ${moved} with the coinpurse still open (balance before ${b0}); player data saved; now SIGKILL` }
+  })
+  await hardKill('kill-open')
+}
+
 async function phaseKillStorm () {
   await give('alice', 'gold_nugget', 30)
   await give('sam', 'iron_nugget', 30)
@@ -1191,13 +1272,14 @@ async function phaseVerify () {
   const label = process.argv[3] || 'restart'
   // Currencies loaded and readable after the restart (H2 opened, no corruption).
   await check(`verify.${label}.database`, { actor: NAMES.ben, command: '/currency list all' }, async () => {
-    const { matched, lines } = await say('ben', '/currency list all', /Doubloon/, 10000)
+    const { matched, lines } = await sayAllPages('ben', '/currency list all', /Doubloon/, 10000)
     return { pass: matched, reply: lines, detail: 'currency list did not show Doubloon after the restart' }
   })
   const expected = {
     'after-stop': 'coins taken out of, or put into, a coinpurse left open at /stop are conserved',
     'after-kill-deposit': `coins put in the coinpurse just before a crash are conserved (moved ${(state.notes.killDeposit || {}).moved})`,
     'after-kill-withdraw': `coins taken out of the coinpurse just before a crash are conserved (moved ${(state.notes.killWithdraw || {}).moved})`,
+    'after-kill-open': `coins taken out of a coinpurse still open at a save and a crash are conserved (moved ${(state.notes.killOpen || {}).moved})`,
     'after-kill-storm': 'coins are conserved across a crash in the middle of mints and coinpurse saves'
   }[label]
   if (expected) note(`verify.${label}.expectation`, expected)
@@ -1228,7 +1310,7 @@ async function phaseDisband () {
     await withdraw('sam', w, pny, 2)
     await deposit('sam', w, pny, 1)
     bots.sam.closeWindow(w); await sleep(1500)
-    const b = (await balances('sam')).penny
+    const b = await balanceSettles('sam', 'penny', shown - 1)
     return { pass: shown === state.notes.pennyBefore && b === shown - 1, detail: `purse showed ${shown} (balance was ${state.notes.pennyBefore}); balance now ${b}` }
   })
   await invariant('disband-owner')
@@ -1237,7 +1319,7 @@ async function phaseDisband () {
   await cmd('disband.admin', 'ben', '/f disband Alpha', /Successfully disbanded faction/i)
   await sleep(1500)
   await check('disband.admin-retires', { actor: NAMES.ben, command: '/currency list retired' }, async () => {
-    const { lines } = await say('ben', '/currency list retired', /Doubloon|no currencies/i, 6000)
+    const { lines } = await sayAllPages('ben', '/currency list retired', /Doubloon/)
     return { pass: lines.some(l => /Doubloon/.test(l)) && lines.some(l => /Forge/.test(l)), reply: lines, detail: 'expected Doubloon and Forge in the retired list after an operator disbanded Alpha' }
   })
   await invariant('disband-admin')
@@ -1276,12 +1358,13 @@ const PHASES = {
   'adv-stop-open': phaseStopOpen,
   'adv-kill-deposit': phaseKillDeposit,
   'adv-kill-withdraw': phaseKillWithdraw,
+  'adv-kill-open': phaseKillOpen,
   'adv-kill-storm': phaseKillStorm,
   'adv-verify': phaseVerify,
   'adv-disband': phaseDisband,
   'adv-creative': phaseCreative
 }
-const LEAVES_SERVER_DOWN = new Set(['adv-stop-open', 'adv-kill-deposit', 'adv-kill-withdraw', 'adv-kill-storm'])
+const LEAVES_SERVER_DOWN = new Set(['adv-stop-open', 'adv-kill-deposit', 'adv-kill-withdraw', 'adv-kill-open', 'adv-kill-storm'])
 
 ;(async () => {
   if (!PHASES[PHASE]) throw new Error(`unknown phase ${PHASE}`)

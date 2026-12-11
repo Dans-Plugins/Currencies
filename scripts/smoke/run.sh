@@ -230,6 +230,9 @@ if [ "$SUITE" = adversarial ]; then
   aphase adv-kill-withdraw; wait_server_exit
   start_server
   aphase adv-verify after-kill-withdraw
+  aphase adv-kill-open;     wait_server_exit
+  start_server
+  aphase adv-verify after-kill-open
   aphase adv-kill-storm;    wait_server_exit
   start_server
   aphase adv-verify after-kill-storm
