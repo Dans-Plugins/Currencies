@@ -1,7 +1,6 @@
 package com.dansplugins.currencies.journal
 
 import org.jooq.DSLContext
-import org.jooq.exception.DataAccessException
 import org.jooq.impl.DSL
 import java.util.UUID
 
@@ -57,17 +56,15 @@ class CoinLedger(private val dsl: DSLContext) {
         val tx = DSL.using(cfg)
         // The number is claimed first, with a conditional write: a concurrent save of the same player
         // waits on this row until we commit, and then finds its own number no longer the newest.
-        var claimed = tx.update(seqTable).set(seqValue, receipt.seq)
+        val claimed = tx.update(seqTable).set(seqValue, receipt.seq)
             .where(seqPlayer.eq(playerId)).and(seqValue.lt(receipt.seq)).execute() == 1
         if (!claimed) {
             val exists = tx.fetchExists(tx.selectOne().from(seqTable).where(seqPlayer.eq(playerId)))
             if (exists) return@transactionResult false
-            try {
-                tx.insertInto(seqTable).set(seqPlayer, playerId).set(seqValue, receipt.seq).execute()
-                claimed = true
-            } catch (e: DataAccessException) {
-                return@transactionResult false
-            }
+            // Not caught: "false" means a newer save is stored, and the caller then lets the coinpurse be
+            // opened from the balances. Any failure here, a row added by someone else at this very moment
+            // included, must reach the caller as one, so that the save is tried again.
+            tx.insertInto(seqTable).set(seqPlayer, playerId).set(seqValue, receipt.seq).execute()
         }
         for ((currency, total) in receipt.totals) setBalance(tx, playerId, currency, total.coerceAtLeast(0))
         true

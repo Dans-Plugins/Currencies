@@ -138,4 +138,15 @@ class CoinLedgerTest {
         assertNull(ledger.mintState(done))
         assertEquals("PENDING", ledger.mintState(old))
     }
+
+    /** "False" means a newer save is stored. An error on a player's first save must not be mistaken for that. */
+    @Test
+    fun `a first save that the database refuses for any other reason throws`() {
+        JournalTestDb().use { db ->
+            db.connection.createStatement().use { it.execute("alter table `currencies_purse_seq` add constraint `refuse` check (`seq` < 0)") }
+            org.junit.jupiter.api.Assertions.assertThrows(org.jooq.exception.DataAccessException::class.java) {
+                CoinLedger(db.dsl).applyPurse("alice", PurseReceipt(5, mapOf("gold" to 1)))
+            }
+        }
+    }
 }

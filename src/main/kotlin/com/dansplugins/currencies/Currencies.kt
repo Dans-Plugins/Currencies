@@ -19,6 +19,7 @@ import com.dansplugins.currencies.permission.CurrenciesFactionPermissions
 import com.dansplugins.currencies.permission.CurrencyPermissionRepair
 import com.dansplugins.currencies.permission.MfCopies
 import com.dansplugins.currencies.persistence.WritesInFlight
+import com.dansplugins.currencies.persistence.migrateDatabase
 import com.dansplugins.currencies.service.Services
 import com.dansplugins.currencies.trace.TraceClient
 import com.dansplugins.currencies.trace.TraceReportingCommand
@@ -203,11 +204,7 @@ class Currencies : JavaPlugin() {
                 .baselineVersion("0")
                 .validateOnMigrate(false)
                 .load()
-            // MySQL and MariaDB cannot roll back DDL, so a migration that failed part way leaves a failed
-            // row in the history that makes every later start refuse with "contains a failed migration".
-            // Every statement of this plugin's scripts is safe to run again, so the row is cleared first.
-            flyway.repair()
-            flyway.migrate()
+            migrateDatabase(flyway)
         } catch (e: Exception) {
             throw IllegalStateException("the database migration failed: ${e.message}", e)
         } finally {

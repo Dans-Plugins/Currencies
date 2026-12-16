@@ -18,8 +18,8 @@ import java.util.logging.Level.SEVERE
 
 class InventoryCloseListener(private val plugin: Currencies) : Listener {
 
-    /** Why a coinpurse is saved: it closed, or it is still open and was changed. */
-    private enum class SaveKind { CLOSE, OPEN }
+    /** Why a coinpurse is saved: it closed, it is still open and was changed, or an earlier save failed. */
+    private enum class SaveKind { CLOSE, OPEN, RETRY }
 
     /** Players already told that a save of their open coinpurse failed. Cleared when it closes. */
     private val openSaveFailureNotified = ConcurrentHashMap.newKeySet<UUID>()
@@ -69,7 +69,7 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
         } catch (e: PlayerDataSaveException) {
             // The player's data did not reach the disk. The database is left as it is, which is what
             // the disk still agrees with, and the save is tried again until it works (see retrySave).
-            saveFailed(player, kind, ticket, e)
+            saveFailed(player, kind, e)
             return
         } catch (e: Exception) {
             finishFailed(player, kind, e)
@@ -85,7 +85,7 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
         }
     }
 
-    /** Players whose data could not be saved and whose coinpurse stays closed until it can. */
+    /** Players whose player file or balances could not be written, and whose coinpurse stays closed until they can. */
     private val retrying = ConcurrentHashMap.newKeySet<UUID>()
 
     /**
@@ -94,7 +94,7 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
      * coinpurse stays closed (it would be filled from the older balances) and the save is repeated
      * every [RETRY_TICKS] until it works, the player leaves, or the plugin disables.
      */
-    private fun saveFailed(player: Player, kind: SaveKind, ticket: Long, e: PlayerDataSaveException) {
+    private fun saveFailed(player: Player, kind: SaveKind, e: PlayerDataSaveException) {
         plugin.logger.log(SEVERE, "${e.message}. The coinpurse of ${player.name} (${player.uniqueId}) stays closed and the save is retried; the database was not changed.", e)
         if (!retrying.add(player.uniqueId)) {
             // A retry is already running and will store the newest receipt: this save's hold ends here.
@@ -102,18 +102,18 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
             return
         }
         tellFailure(player, kind, "The server could not save your player data, so your coinpurse is closed for now. It opens again once saving works. Nothing is lost.")
-        scheduleRetry(player, ticket)
+        scheduleRetry(player)
     }
 
-    private fun scheduleRetry(player: Player, ticket: Long) {
+    private fun scheduleRetry(player: Player) {
         try {
-            plugin.server.scheduler.runTaskLater(plugin, Runnable { retrySave(player, ticket) }, RETRY_TICKS)
+            plugin.server.scheduler.runTaskLater(plugin, Runnable { retrySave(player) }, RETRY_TICKS)
         } catch (e: Exception) {
             giveUpRetry(player)
         }
     }
 
-    private fun retrySave(player: Player, ticket: Long) {
+    private fun retrySave(player: Player) {
         val uuid = player.uniqueId
         if (!retrying.contains(uuid)) return // shut down meanwhile
         if (plugin.server.getPlayer(uuid) !== player) return giveUpRetry(player)
@@ -123,13 +123,15 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
             file.read()
         } catch (e: PlayerDataSaveException) {
             plugin.logger.warning("Saving the player data of ${player.name} still fails: ${e.message}")
-            return scheduleRetry(player, ticket)
+            return scheduleRetry(player)
         }
         retrying.remove(uuid)
         val receipt = receipts.purse ?: return plugin.coinpurseSaves.end(uuid)
-        plugin.logger.info("Saving the player data of ${player.name} works again; their coinpurse is stored now.")
+        // Numbered now, on the main thread: the receipt just read is the newest there is, and the number of
+        // a save whose write failed has been used up.
+        val ticket = plugin.coinpurseSaves.ticket()
         try {
-            plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable { commit(player, receipt, ticket, SaveKind.CLOSE) })
+            plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable { commit(player, receipt, ticket, SaveKind.RETRY) })
         } catch (e: Exception) {
             plugin.coinpurseSaves.end(uuid)
         }
@@ -183,25 +185,44 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
         return plugin.coinJournal.stagePurse(PlayerReceiptFile(plugin, player), totals)
     }
 
-    /** Async (or in place while disabling): brings the stored balances up to the receipt. */
+    /**
+     * Async (or in place while disabling): brings the stored balances up to the receipt. If that fails,
+     * the coinpurse stays closed and the write is tried again: opened now, it would be filled from the
+     * old balances, copying coins just taken out, and its next save would replace the receipt.
+     */
     private fun commit(player: Player, receipt: PurseReceipt, ticket: Long, kind: SaveKind) {
+        var held = false
         try {
+            var stored = true
             val wrote = plugin.coinpurseSaves.writeIfNewest(player.uniqueId, ticket) {
-                writeCoinpurse(player, receipt, kind)
+                stored = writeCoinpurse(player, receipt, kind)
             }
             if (!wrote) {
                 // A newer snapshot was saved first, so this older one would put back a stale total.
                 plugin.logger.fine("Skipped an older coinpurse snapshot of ${player.name}")
             }
+            held = !stored && holdForRetry(player)
         } finally {
             // Saves of one player run in turn, so an open save that failed while this close save
             // waited has set its marker by now: clearing it here, too, leaves none behind.
             if (kind == SaveKind.CLOSE) openSaveFailureNotified.remove(player.uniqueId)
-            plugin.coinpurseSaves.end(player.uniqueId)
+            if (!held) plugin.coinpurseSaves.end(player.uniqueId)
         }
     }
 
-    private fun writeCoinpurse(player: Player, receipt: PurseReceipt, kind: SaveKind) {
+    /**
+     * Keeps the hold of a save whose write failed, for a retry. False when there is none to keep it for:
+     * one is already running and stores the newest receipt, or the plugin is disabling (the next join
+     * applies the receipt then).
+     */
+    private fun holdForRetry(player: Player): Boolean {
+        if (!plugin.isEnabled || !retrying.add(player.uniqueId)) return false
+        scheduleRetry(player) // ends the hold itself if nothing can be scheduled any more
+        return true
+    }
+
+    /** Returns whether the stored balances are now at least as new as [receipt]. */
+    private fun writeCoinpurse(player: Player, receipt: PurseReceipt, kind: SaveKind): Boolean {
         try {
             if (!plugin.coinJournal.commitPurse(player.uniqueId.toString(), receipt)) {
                 plugin.logger.warning(
@@ -209,15 +230,17 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
                         "newer save number than ${receipt.seq}. Its contents are in the player's saved data: ${receipt.totals}"
                 )
             }
+            return true
         } catch (e: Exception) {
-            // The receipt is in the player's data, so the next join writes these totals: nothing is lost.
-            tellFailure(player, kind, "Failed to save your coinpurse: ${e.message}")
+            // The receipt is in the player's data, so a retry or the next join writes these totals: nothing is lost.
+            tellFailure(player, kind, "Failed to save your coinpurse: ${e.message}. It stays closed until saving works. Nothing is lost.")
             plugin.logger.log(
                 SEVERE,
                 "Failed to save the coinpurse of ${player.name} (${player.uniqueId}): ${e.message}. " +
-                    "Its contents are in the player's saved data and are stored at their next join: ${receipt.totals}",
+                    "It stays closed and the save is retried. Its contents are in the player's saved data and are stored at their next join at the latest: ${receipt.totals}",
                 e
             )
+            return false
         }
     }
 
@@ -227,6 +250,7 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
      * time); a save at close always tells them.
      */
     private fun tellFailure(player: Player, kind: SaveKind, message: String) {
+        if (kind == SaveKind.RETRY) return // told when it first failed
         if (kind == SaveKind.OPEN && !openSaveFailureNotified.add(player.uniqueId)) return
         player.sendMessage("$RED$message")
     }

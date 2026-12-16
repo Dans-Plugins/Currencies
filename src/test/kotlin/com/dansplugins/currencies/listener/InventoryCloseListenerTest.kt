@@ -205,7 +205,45 @@ class InventoryCloseListenerTest {
         assertTrue(messages.single().startsWith("${RED}Failed to save your coinpurse"), messages.single())
         assertTrue(logged.single().contains("stored at their next join"), logged.single())
         assertEquals(mapOf("gold" to 3, "silver" to 0), receipts().purse!!.totals)
+    }
+
+    /**
+     * Without a crash: a coinpurse opened after a failed write would be filled from the old balance,
+     * which still has the coins just taken out, and closing it would replace the receipt that has the right totals.
+     */
+    @Test
+    fun `a failed write of the balances holds the coinpurse closed until a retry stores them`() {
+        collectLater()
+        db.setBalance(playerKey, "gold", 10)
+        fun rename(from: String, to: String) = db.connection.createStatement().use { it.execute("alter table `$from` rename to `$to`") }
+        rename("currencies_purse_seq", "away")
+
+        close(coinpurse(), listOf(coin(goldItem, 3)))
+
+        assertEquals(10, balance("gold"))
+        assertTrue(coinpurseSaves.isSaving(playerUuid), "a coinpurse filled from the old balance would copy 7 coins")
+        later.removeAt(0).run()
+        assertTrue(coinpurseSaves.isSaving(playerUuid), "still failing, still closed")
+        rename("away", "currencies_purse_seq")
+        later.removeAt(0).run()
+        assertEquals(3, balance("gold"))
         assertFalse(coinpurseSaves.isSaving(playerUuid))
+        assertTrue(later.isEmpty())
+    }
+
+    @Test
+    fun `a failed write ends its hold when the player leaves, and while the plugin disables`() {
+        collectLater()
+        db.connection.createStatement().use { it.execute("drop table `currencies_purse_seq`") }
+        close(coinpurse(), listOf(coin(goldItem, 3)))
+        every { player.isOnline } returns false
+        later.removeAt(0).run()
+        assertFalse(coinpurseSaves.isSaving(playerUuid), "the next join applies the receipt")
+
+        every { plugin.isEnabled } returns false
+        listener.saveNow(player, listOf(coin(goldItem, 4)))
+        assertFalse(coinpurseSaves.isSaving(playerUuid), "disabling must not wait for a retry that cannot run")
+        assertTrue(later.isEmpty())
     }
 
     @Test
