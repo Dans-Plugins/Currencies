@@ -6,8 +6,12 @@
 # currencies, balances, descriptions and retirement persist, and records every exception the server
 # logs against the step that caused it.
 #
-# Usage: scripts/smoke/run.sh [--jar PATH] [--seed auto|always|never] [--keep]
+# Usage: scripts/smoke/run.sh [--jar PATH] [--suite smoke|adversarial] [--seed auto|always|never] [--keep]
 #
+#   --suite NAME   "smoke" (default): every command, two restarts. "adversarial": races, item abuse,
+#                  faction events, /stop and SIGKILL with coinpurses open, and a coin conservation
+#                  check after every scenario (see adversarial.js). The adversarial suite runs with
+#                  currencies.powerCostEnabled off unless SMOKE_POWER_COST=true.
 #   --jar PATH     Currencies jar to test (default: ./gradlew shadowJar, then build/libs/*-all.jar)
 #   --seed MODE    When /currency create fails on the jar under test, the later command checks have
 #                  no currency to work on. "auto" (default) then creates the currency with the
@@ -21,6 +25,7 @@
 #   SMOKE_PORT=25631  SMOKE_RCON_PORT=25632  SMOKE_JAVA=java (must be Java 21+ for 1.21.11)
 #   SMOKE_CACHE=~/.cache/currencies-smoke   SMOKE_DIR=build/smoke
 #   SMOKE_POWER_COST=false (turn currencies.powerCostEnabled off for every boot)
+#   SMOKE_BOOT_TIMEOUT=1200 (seconds to wait for each boot)
 #
 # Output: $SMOKE_DIR/report.md (pass/fail table and every exception with its step), plus
 # results.jsonl and the server logs. Exit status is non-zero when any check failed or any exception
@@ -41,19 +46,25 @@ SMOKE_JAVA="${SMOKE_JAVA:-}"
 RCON_PASS="smoke-$$"
 
 JAR=""
+SUITE="smoke"
 SEED="auto"
 KEEP=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --jar) JAR="$(realpath "$2")"; shift 2 ;;
+    --suite) SUITE="$2"; shift 2 ;;
     --seed) SEED="$2"; shift 2 ;;
     --keep) KEEP=1; shift ;;
-    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
 log() { echo "[smoke] $*"; }
+case "$SUITE" in smoke|adversarial) ;; *) echo "unknown suite: $SUITE" >&2; exit 2 ;; esac
+if [ "$SUITE" = adversarial ]; then SMOKE_POWER_COST="${SMOKE_POWER_COST:-false}"; fi
+# A throwaway test server has no business sending usage reports.
+export TRACE_USAGE_REPORTING="${TRACE_USAGE_REPORTING:-off}"
 
 # ---- Java ------------------------------------------------------------------------------------
 java_major() { "$1" -version 2>&1 | sed -n 's/.*version "\([0-9]*\).*/\1/p' | head -1; }
@@ -132,6 +143,9 @@ max-players=10
 enforce-secure-profile=false
 motd=Currencies smoke test
 EOF
+# A slow or busy disk can hold a world save for over a minute; let the watchdog wait rather than
+# kill the server in the middle of a run.
+printf 'settings:\n  timeout-time: 600\n' > "$SERVER/spigot.yml"
 cp "$MF_JAR" "$SERVER/plugins/"
 install_currencies() { rm -f "$SERVER"/plugins/currencies-*.jar; cp "$1" "$SERVER/plugins/currencies-under-test.jar"; }
 install_currencies "$JAR"
@@ -154,7 +168,7 @@ start_server() {
     < /dev/null > "$SMOKE_DIR/console-$START_N.log" 2>&1) &
   SERVER_PID=$!
   echo "$SERVER_PID" > "$SMOKE_DIR/server.pid"
-  local deadline=$((SECONDS + 600))
+  local deadline=$((SECONDS + ${SMOKE_BOOT_TIMEOUT:-1200}))
   until grep -q 'Done (' "$SMOKE_DIR/console-$START_N.log" 2>/dev/null; do
     if ! kill -0 "$SERVER_PID" 2>/dev/null; then echo "server exited during boot; see console-$START_N.log" >&2; return 1; fi
     [ $SECONDS -lt $deadline ] || { echo "server did not finish booting" >&2; return 1; }
@@ -173,11 +187,61 @@ stop_server() {
   wait "$SERVER_PID" 2>/dev/null || true
   SERVER_PID=""
 }
+# For phases that bring the server down themselves (/stop, SIGKILL): wait for the process to go.
+wait_server_exit() {
+  [ -n "$SERVER_PID" ] || return 0
+  for _ in $(seq 1 90); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 1; done
+  kill -0 "$SERVER_PID" 2>/dev/null && { log "server still up after the phase; killing pid $SERVER_PID"; kill -9 "$SERVER_PID" 2>/dev/null || true; }
+  wait "$SERVER_PID" 2>/dev/null || true
+  SERVER_PID=""
+}
 trap stop_server EXIT
 
 export SMOKE_PORT SMOKE_RCON_PORT RCON_PASS MC_VERSION
 export SMOKE_SERVER="$SERVER" SMOKE_RESULTS="$SMOKE_DIR/results.jsonl"
 phase() { log "phase: $1"; SMOKE_BOOT=$START_N node "$HERE/smoke.js" "$1" || true; }
+aphase() { log "phase: $*"; SMOKE_BOOT=$START_N node "$HERE/adversarial.js" "$@" || true; }
+
+finish() {
+  node "$HERE/report.js" "$SMOKE_DIR" > "$SMOKE_DIR/report.md"
+  cat "$SMOKE_DIR/report.md"
+  if grep -q '^RESULT: PASS' "$SMOKE_DIR/report.md"; then
+    [ "$KEEP" = 1 ] || rm -rf "$SERVER"
+    exit 0
+  fi
+  log "server directory kept at $SERVER"
+  exit 1
+}
+
+if [ "$SUITE" = adversarial ]; then
+  start_server
+  aphase adv-setup
+  aphase adv-concurrency
+  aphase adv-items
+  aphase adv-uses
+  aphase adv-members
+  aphase adv-disconnect
+  aphase adv-stop-open;     wait_server_exit
+  start_server
+  aphase adv-verify after-stop
+  aphase adv-kill-deposit;  wait_server_exit
+  start_server
+  aphase adv-verify after-kill-deposit
+  aphase adv-kill-withdraw; wait_server_exit
+  start_server
+  aphase adv-verify after-kill-withdraw
+  aphase adv-kill-open;     wait_server_exit
+  start_server
+  aphase adv-verify after-kill-open
+  aphase adv-kill-storm;    wait_server_exit
+  start_server
+  aphase adv-verify after-kill-storm
+  aphase adv-disband
+  aphase adv-creative
+  stop_server
+  trap - EXIT
+  finish
+fi
 
 # Boot 1: the jar under test, fresh world.
 start_server
@@ -212,12 +276,4 @@ start_server
 phase final
 stop_server
 trap - EXIT
-
-node "$HERE/report.js" "$SMOKE_DIR" > "$SMOKE_DIR/report.md"
-cat "$SMOKE_DIR/report.md"
-if grep -q '^RESULT: PASS' "$SMOKE_DIR/report.md"; then
-  [ "$KEEP" = 1 ] || rm -rf "$SERVER"
-  exit 0
-fi
-log "server directory kept at $SERVER"
-exit 1
+finish
