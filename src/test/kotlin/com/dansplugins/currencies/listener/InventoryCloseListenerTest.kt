@@ -1,21 +1,19 @@
 package com.dansplugins.currencies.listener
 
 import com.dansplugins.currencies.Currencies
-import com.dansplugins.currencies.balance.Balance
 import com.dansplugins.currencies.coinpurse.CoinpurseInventoryHolder
 import com.dansplugins.currencies.coinpurse.CoinpurseSaves
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
+import com.dansplugins.currencies.journal.CoinJournal
+import com.dansplugins.currencies.journal.CoinLedger
+import com.dansplugins.currencies.journal.JournalTestDb
+import com.dansplugins.currencies.journal.Receipts
 import com.dansplugins.factionsystem.faction.MfFactionId
-import com.dansplugins.factionsystem.failure.ServiceFailure
-import com.dansplugins.factionsystem.failure.ServiceFailureType.CONFLICT
-import com.dansplugins.factionsystem.failure.ServiceFailureType.GENERAL
-import com.dansplugins.factionsystem.player.MfPlayerId
-import dev.forkhandles.result4k.Failure
-import dev.forkhandles.result4k.Success
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import io.mockk.verifyOrder
 import org.bukkit.ChatColor.RED
 import org.bukkit.Location
 import org.bukkit.World
@@ -25,8 +23,12 @@ import org.bukkit.event.inventory.InventoryCloseEvent
 import org.bukkit.inventory.Inventory
 import org.bukkit.inventory.InventoryHolder
 import org.bukkit.inventory.ItemStack
+import org.bukkit.persistence.PersistentDataContainer
+import org.bukkit.persistence.PersistentDataType
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -34,6 +36,11 @@ import java.util.UUID
 import java.util.logging.Level.SEVERE
 import java.util.logging.Level.WARNING
 
+/**
+ * A coinpurse save is a receipt in the player's data and a saved player file (main thread), then a
+ * database write (async), in that order (#332). The database here is a real in-memory H2 built from
+ * the plugin's migrations; the server around it is mocked and runs every task as it is scheduled.
+ */
 class InventoryCloseListenerTest {
 
     private val goldItem = mockk<ItemStack>(relaxed = true)
@@ -41,35 +48,45 @@ class InventoryCloseListenerTest {
     private val gold = Currency(id = CurrencyId("gold"), factionId = MfFactionId("faction"), name = "Gold", item = goldItem)
     private val silver = Currency(id = CurrencyId("silver"), factionId = MfFactionId("faction"), name = "Silver", item = silverItem)
 
+    private val db = JournalTestDb()
+    private val journal = CoinJournal(CoinLedger(db.dsl))
+
     private val plugin = mockk<Currencies>(relaxed = true) {
         every { name } returns "currencies"
     }
     private val currencyService = plugin.services.currencyService
-    private val balanceService = plugin.services.balanceService
     private val listener = InventoryCloseListener(plugin)
 
     private val world = mockk<World>(relaxed = true)
     private val location = mockk<Location>(relaxed = true)
     private val playerUuid = UUID.randomUUID()
-    private val playerId = MfPlayerId(playerUuid.toString())
+    private val playerKey = playerUuid.toString()
+
+    /** The player's persistent data container, as a map: what the receipt is written to. */
+    private val stored = mutableMapOf<String, String>()
+    private val container = mockk<PersistentDataContainer>(relaxed = true) {
+        every { get(any(), PersistentDataType.STRING) } answers { stored["receipts"] }
+        every { set(any(), PersistentDataType.STRING, any<String>()) } answers { stored["receipts"] = thirdArg() }
+        every { remove(any()) } answers { stored.remove("receipts"); Unit }
+    }
     private val player = mockk<Player>(relaxed = true) {
         every { uniqueId } returns playerUuid
         every { world } returns this@InventoryCloseListenerTest.world
         every { location } returns this@InventoryCloseListenerTest.location
+        every { persistentDataContainer } returns container
+        every { isOnline } returns true
     }
 
-    private val savedBalances = mutableListOf<Balance>()
     private val coinpurseSaves = CoinpurseSaves()
+    private val scheduler = plugin.server.scheduler
 
-    /**
-     * Balances are saved on the scheduler's async thread and leftover items are dropped back on the
-     * main thread, so every scheduled task is run as soon as it is scheduled rather than only
-     * asserting that it was.
-     */
     @BeforeEach
     fun runScheduledTasksInline() {
+        db.addCurrency("gold", 100)
+        db.addCurrency("silver", 100)
         every { plugin.isEnabled } returns true
         every { plugin.coinpurseSaves } returns coinpurseSaves
+        every { plugin.coinJournal } returns journal
         every { plugin.server.getPlayer(playerUuid) } answers { if (player.isOnline) player else null }
         every { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) } answers {
             secondArg<Runnable>().run()
@@ -80,9 +97,10 @@ class InventoryCloseListenerTest {
             mockk(relaxed = true)
         }
         every { currencyService.currencies } returns listOf(gold, silver)
-        every { balanceService.getBalance(any(), any()) } returns null
-        every { balanceService.save(capture(savedBalances)) } answers { Success(firstArg()) }
     }
+
+    @AfterEach
+    fun closeDatabase() = db.close()
 
     private fun coin(currencyItem: ItemStack, amount: Int) = mockk<ItemStack>(relaxed = true) {
         every { this@mockk.amount } returns amount
@@ -104,48 +122,44 @@ class InventoryCloseListenerTest {
 
     private fun coinpurse() = mockk<CoinpurseInventoryHolder>(relaxed = true)
 
+    private fun balance(currency: String) = db.balance(playerKey, currency)
+    private fun receipts() = Receipts.decode(stored["receipts"])
+
     @Test
     fun `closing an inventory that is not a coinpurse saves nothing`() {
         close(mockk<InventoryHolder>(relaxed = true), listOf(coin(goldItem, 5)))
-        verify(exactly = 0) { balanceService.save(any()) }
-        verify(exactly = 0) { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
+        assertEquals(0, balance("gold"))
+        assertEquals(0L, journal.ledger.purseSeq(playerKey))
+        verify(exactly = 0) { scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
+        verify(exactly = 0) { player.saveData() }
     }
 
     @Test
     fun `a coinpurse closed by a non-player saves nothing`() {
         close(coinpurse(), listOf(coin(goldItem, 5)), closer = mockk<HumanEntity>(relaxed = true))
-        verify(exactly = 0) { balanceService.save(any()) }
+        assertEquals(0, balance("gold"))
     }
 
     @Test
     fun `each currency's balance is the sum of its stacks in the coinpurse`() {
         close(coinpurse(), listOf(coin(goldItem, 64), null, coin(goldItem, 6), coin(silverItem, 3)))
-        assertEquals(
-            listOf(
-                Balance(playerId, gold.id, balance = 70),
-                Balance(playerId, silver.id, balance = 3)
-            ),
-            savedBalances
-        )
+        assertEquals(70, balance("gold"))
+        assertEquals(3, balance("silver"))
     }
 
     @Test
     fun `a currency absent from the coinpurse is saved with a zero balance`() {
+        db.setBalance(playerKey, "silver", 9)
         close(coinpurse(), listOf(coin(goldItem, 12)))
-        assertEquals(
-            listOf(
-                Balance(playerId, gold.id, balance = 12),
-                Balance(playerId, silver.id, balance = 0)
-            ),
-            savedBalances
-        )
+        assertEquals(12, balance("gold"))
+        assertEquals(0, balance("silver"))
     }
 
     @Test
-    fun `an existing balance is updated in place, keeping its version`() {
-        every { balanceService.getBalance(playerId, gold.id) } returns Balance(playerId, gold.id, version = 4, balance = 100)
+    fun `an existing balance is replaced by what the coinpurse holds`() {
+        db.setBalance(playerKey, "gold", 100)
         close(coinpurse(), listOf(coin(goldItem, 30)))
-        assertEquals(Balance(playerId, gold.id, version = 4, balance = 30), savedBalances.first())
+        assertEquals(30, balance("gold"))
     }
 
     @Test
@@ -156,81 +170,46 @@ class InventoryCloseListenerTest {
         }
         close(coinpurse(), listOf(coin(goldItem, 2), dirt))
         verify(exactly = 1) { world.dropItem(location, dirt) }
-        assertEquals(
-            listOf(
-                Balance(playerId, gold.id, balance = 2),
-                Balance(playerId, silver.id, balance = 0)
-            ),
-            savedBalances
-        )
+        assertEquals(2, balance("gold"))
+    }
+
+    /** The core of #332: the receipt and the saved file come first, the balances after. */
+    @Test
+    fun `the receipt is recorded and the player's data saved before the balances are written`() {
+        var balanceWhenSaved = -1
+        var receiptWhenSaved: Receipts? = null
+        every { player.saveData() } answers {
+            balanceWhenSaved = balance("gold")
+            receiptWhenSaved = receipts()
+        }
+
+        close(coinpurse(), listOf(coin(goldItem, 7)))
+
+        assertEquals(0, balanceWhenSaved, "the balances were written before the player's data was saved")
+        assertEquals(mapOf("gold" to 7, "silver" to 0), receiptWhenSaved!!.purse!!.totals)
+        assertEquals(7, balance("gold"))
+        assertEquals(receiptWhenSaved!!.purse!!.seq, journal.ledger.purseSeq(playerKey))
     }
 
     @Test
-    fun `a failed save is reported to the player and the remaining currencies are still saved`() {
-        every { balanceService.save(match { it.currencyId == gold.id }) } returns
-            Failure(ServiceFailure(GENERAL, "database unavailable", RuntimeException("database unavailable")))
+    fun `a failed write of the balances leaves the receipt, which the next join applies`() {
+        db.connection.createStatement().use { it.execute("drop table `currencies_purse_seq`") }
         val messages = mutableListOf<String>()
         every { player.sendMessage(capture(messages)) } returns Unit
-        close(coinpurse(), listOf(coin(goldItem, 1), coin(silverItem, 2)))
-        assertEquals(listOf("${RED}Failed to save balance for Gold: database unavailable"), messages)
-        verify(exactly = 1) { balanceService.save(Balance(playerId, silver.id, balance = 2)) }
-    }
-
-    /**
-     * The coinpurse holds the whole balance, so a save refused because the stored version moved on
-     * is written again over the newer version rather than the coins in it being lost.
-     */
-    @Test
-    fun `a save refused as a conflict is retried over the latest version and the coins are kept`() {
-        every { balanceService.getBalance(playerId, gold.id) } returnsMany listOf(
-            Balance(playerId, gold.id, version = 1, balance = 9),
-            Balance(playerId, gold.id, version = 2, balance = 9)
-        )
-        every { balanceService.save(match { it.currencyId == gold.id && it.version == 1 }) } returns
-            Failure(ServiceFailure(CONFLICT, "Invalid version: 1", RuntimeException("Invalid version: 1")))
-        every { balanceService.save(match { it.currencyId == gold.id && it.version == 2 }) } answers { Success(firstArg()) }
-        val messages = mutableListOf<String>()
-        every { player.sendMessage(capture(messages)) } returns Unit
-
-        close(coinpurse(), listOf(coin(goldItem, 3)))
-
-        assertEquals(emptyList<String>(), messages)
-        verify(exactly = 1) { balanceService.save(Balance(playerId, gold.id, version = 2, balance = 3)) }
-    }
-
-    @Test
-    fun `a save that keeps conflicting is given up after a few attempts and the lost coins are logged`() {
-        every { balanceService.getBalance(playerId, gold.id) } returns Balance(playerId, gold.id, version = 1, balance = 9)
-        val conflict = RuntimeException("Invalid version: 1")
-        every { balanceService.save(match { it.currencyId == gold.id }) } returns
-            Failure(ServiceFailure(CONFLICT, "Invalid version: 1", conflict))
         val logged = mutableListOf<String>()
         every { plugin.logger.log(SEVERE, capture(logged), any<Throwable>()) } returns Unit
 
         close(coinpurse(), listOf(coin(goldItem, 3)))
 
-        verify(exactly = 3) { balanceService.save(match { it.currencyId == gold.id }) }
-        assertTrue(logged.single().contains("held 3 Gold (gold), which were not saved"), logged.single())
-        assertTrue(logged.single().contains(playerUuid.toString()), logged.single())
-    }
-
-    @Test
-    fun `a failure other than a conflict is not retried`() {
-        every { balanceService.save(match { it.currencyId == gold.id }) } returns
-            Failure(ServiceFailure(GENERAL, "database unavailable", RuntimeException("database unavailable")))
-
-        close(coinpurse(), listOf(coin(goldItem, 1)))
-
-        verify(exactly = 1) { balanceService.save(match { it.currencyId == gold.id }) }
+        assertEquals(1, messages.size)
+        assertTrue(messages.single().startsWith("${RED}Failed to save your coinpurse"), messages.single())
+        assertTrue(logged.single().contains("stored at their next join"), logged.single())
+        assertEquals(mapOf("gold" to 3, "silver" to 0), receipts().purse!!.totals)
+        assertFalse(coinpurseSaves.isSaving(playerUuid))
     }
 
     @Test
     fun `the player is marked as saving until the balances are saved`() {
-        var savingDuringSave = false
-        every { balanceService.save(any()) } answers {
-            savingDuringSave = coinpurseSaves.isSaving(playerUuid)
-            Success(firstArg())
-        }
         var savingAfterClose = false
         every { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) } answers {
             savingAfterClose = coinpurseSaves.isSaving(playerUuid)
@@ -239,26 +218,11 @@ class InventoryCloseListenerTest {
         }
         close(coinpurse(), listOf(coin(goldItem, 1)))
         assertTrue(savingAfterClose, "the save was not marked as pending when the coinpurse closed")
-        assertTrue(savingDuringSave, "the save was not marked as pending while balances were saved")
-        assertFalse(coinpurseSaves.isSaving(playerUuid))
-    }
-
-    /** An exception used to escape the task as a bare stack trace, and stopped every later currency being saved. */
-    @Test
-    fun `an exception for one currency is reported and logged and the others are still saved`() {
-        val error = IllegalStateException("database unavailable")
-        every { balanceService.getBalance(playerId, gold.id) } throws error
-        val messages = mutableListOf<String>()
-        every { player.sendMessage(capture(messages)) } returns Unit
-        close(coinpurse(), listOf(coin(goldItem, 1), coin(silverItem, 2)))
-        assertEquals(listOf("${RED}Failed to save balance for Gold: database unavailable"), messages)
-        verify { plugin.logger.log(SEVERE, any<String>(), error) }
-        verify(exactly = 1) { balanceService.save(Balance(playerId, silver.id, balance = 2)) }
         assertFalse(coinpurseSaves.isSaving(playerUuid))
     }
 
     @Test
-    fun `an exception before any balance is saved is reported and the pending save is cleared`() {
+    fun `an exception before the receipt is recorded is reported and the pending save is cleared`() {
         val error = IllegalStateException("cache unavailable")
         every { currencyService.currencies } throws error
         val messages = mutableListOf<String>()
@@ -267,23 +231,13 @@ class InventoryCloseListenerTest {
         assertEquals(listOf("${RED}Failed to save your coinpurse. The error has been logged for the server staff."), messages)
         verify { plugin.logger.log(SEVERE, any<String>(), error) }
         assertFalse(coinpurseSaves.isSaving(playerUuid))
+        verify(exactly = 0) { scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
     }
 
-    /**
-     * Live-tested: coins put into a coinpurse were committed to the database on close while the
-     * inventory reached disk only at the next player-data save, so a crash in between gave them
-     * back. The player's data is now written right after the balances are committed.
-     */
     @Test
-    fun `the player's data is saved on the main thread after the balances are committed`() {
-        every { player.isOnline } returns true
-        val order = mutableListOf<String>()
-        every { balanceService.save(any()) } answers { order += "balance"; Success(firstArg()) }
-        every { player.saveData() } answers { order += "playerdata" }
-
+    fun `the player's data is saved on the main thread`() {
         close(coinpurse(), listOf(coin(goldItem, 7)))
-
-        assertEquals(listOf("balance", "balance", "playerdata"), order)
+        verify(exactly = 1) { player.saveData() }
     }
 
     @Test
@@ -293,27 +247,83 @@ class InventoryCloseListenerTest {
         close(coinpurse(), listOf(coin(goldItem, 7)))
 
         verify(exactly = 0) { player.saveData() }
+        assertEquals(7, balance("gold"))
     }
 
     @Test
     fun `the player's data is not saved from a stale Player after the player rejoined`() {
-        every { player.isOnline } returns true
         every { plugin.server.getPlayer(playerUuid) } returns mockk<Player>(relaxed = true)
 
         close(coinpurse(), listOf(coin(goldItem, 7)))
 
         verify(exactly = 0) { player.saveData() }
+        assertEquals(7, balance("gold"))
     }
 
     @Test
-    fun `a failure to save the player's data is logged and does not undo the balance`() {
-        every { player.isOnline } returns true
-        every { player.saveData() } throws IllegalStateException("disk full")
+    fun `a coinpurse save the database refuses as older than one it holds is logged, not dropped silently`() {
+        journal.ledger.applyPurse(playerKey, com.dansplugins.currencies.journal.PurseReceipt(Long.MAX_VALUE / 2, mapOf("gold" to 1)))
+        close(coinpurse(), listOf(coin(goldItem, 7)))
+        verify { plugin.logger.warning(match<String> { it.contains("was not stored") }) }
+    }
+
+    private val later = mutableListOf<Runnable>()
+
+    private fun collectLater() {
+        every { scheduler.runTaskLater(plugin, any<Runnable>(), any<Long>()) } answers { later += secondArg<Runnable>(); mockk(relaxed = true) }
+    }
+
+    @Test
+    fun `a failure to save the player's data keeps the database as it was, holds the coinpurse closed, and retries`() {
+        collectLater()
+        var failing = true
+        every { player.saveData() } answers { if (failing) throw IllegalStateException("disk full") }
+        val messages = mutableListOf<String>()
+        every { player.sendMessage(capture(messages)) } returns Unit
 
         close(coinpurse(), listOf(coin(goldItem, 7)))
 
-        assertEquals(Balance(playerId, gold.id, balance = 7), savedBalances.first())
-        verify { plugin.logger.log(WARNING, any<String>(), any<IllegalStateException>()) }
+        assertEquals(0, balance("gold"), "the database must not run ahead of the player file")
+        assertTrue(coinpurseSaves.isSaving(playerUuid), "a coinpurse filled from the older balance would copy coins")
+        assertEquals(1, messages.count { it.contains("could not save your player data") })
+        verify { plugin.logger.log(SEVERE, any<String>(), any<Throwable>()) }
+
+        failing = false
+        later.removeAt(0).run()
+        assertEquals(7, balance("gold"))
+        assertFalse(coinpurseSaves.isSaving(playerUuid))
+        assertTrue(later.isEmpty())
+    }
+
+    @Test
+    fun `a save that Paper only logs is detected from the player file, which was not replaced`(@org.junit.jupiter.api.io.TempDir dir: java.io.File) {
+        collectLater()
+        val data = java.io.File(dir, "playerdata/$playerUuid.dat").also { it.parentFile.mkdirs(); it.writeText("old") }
+        data.setLastModified(System.currentTimeMillis() - 60_000)
+        every { world.worldFolder } returns dir
+        every { plugin.server.worlds } returns listOf(world)
+        var works = false
+        every { player.saveData() } answers { if (works) { data.writeText("newer data"); data.setLastModified(System.currentTimeMillis()) } }
+
+        close(coinpurse(), listOf(coin(goldItem, 4)))
+
+        assertEquals(0, balance("gold"))
+        assertTrue(coinpurseSaves.isSaving(playerUuid))
+        works = true
+        later.removeAt(0).run()
+        assertEquals(4, balance("gold"))
+        assertFalse(coinpurseSaves.isSaving(playerUuid))
+    }
+
+    @Test
+    fun `a second failing save does not start a second retry or leak a hold`() {
+        collectLater()
+        every { player.saveData() } throws IllegalStateException("disk full")
+        close(coinpurse(), listOf(coin(goldItem, 7)))
+        close(coinpurse(), listOf(coin(goldItem, 8)))
+        assertEquals(1, later.size)
+        listener.shutdown()
+        assertTrue(coinpurseSaves.awaitIdle(20), "disabling must not wait for retries")
     }
 
     /**
@@ -329,17 +339,14 @@ class InventoryCloseListenerTest {
 
         listener.saveNow(player, listOf(coin(goldItem, 3), coin(silverItem, 1), dirt))
 
-        verify(exactly = 0) { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
-        verify(exactly = 0) { plugin.server.scheduler.runTask(plugin, any<Runnable>()) }
+        verify(exactly = 0) { scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
+        verify(exactly = 0) { scheduler.runTask(plugin, any<Runnable>()) }
         verify(exactly = 1) { world.dropItem(location, dirt) }
-        assertEquals(
-            setOf(Balance(playerId, gold.id, balance = 3), Balance(playerId, silver.id, balance = 1)),
-            savedBalances.toSet()
-        )
+        assertEquals(3, balance("gold"))
+        assertEquals(1, balance("silver"))
         assertFalse(coinpurseSaves.isSaving(playerUuid))
     }
 
-    /** While the plugin disables (when open coinpurses are closed) no task can be scheduled, so the save happens in place. */
     @Test
     fun `a coinpurse closed while the plugin is disabling is saved without scheduling a task`() {
         every { plugin.isEnabled } returns false
@@ -348,10 +355,10 @@ class InventoryCloseListenerTest {
             every { clone() } returns this
         }
         close(coinpurse(), listOf(coin(goldItem, 7), dirt))
-        verify(exactly = 0) { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
-        verify(exactly = 0) { plugin.server.scheduler.runTask(plugin, any<Runnable>()) }
+        verify(exactly = 0) { scheduler.runTaskAsynchronously(plugin, any<Runnable>()) }
+        verify(exactly = 0) { scheduler.runTask(plugin, any<Runnable>()) }
         verify(exactly = 1) { world.dropItem(location, dirt) }
-        assertEquals(Balance(playerId, gold.id, balance = 7), savedBalances.first())
+        assertEquals(7, balance("gold"))
     }
 
     @Test
@@ -361,7 +368,7 @@ class InventoryCloseListenerTest {
         every { live.clone() } returns copy
         close(coinpurse(), listOf(live))
         verify { live.clone() }
-        assertEquals(Balance(playerId, gold.id, balance = 9), savedBalances.first())
+        assertEquals(9, balance("gold"))
     }
 
     @Test
@@ -370,15 +377,11 @@ class InventoryCloseListenerTest {
             every { amount } returns 1
             every { clone() } returns this
         }
-        every { player.isOnline } returns true
 
         listener.saveOpen(player, listOf(coin(goldItem, 6), dirt))
 
         verify(exactly = 0) { world.dropItem(any(), any()) }
-        assertEquals(
-            listOf(Balance(playerId, gold.id, balance = 6), Balance(playerId, silver.id, balance = 0)),
-            savedBalances
-        )
+        assertEquals(6, balance("gold"))
         verify(exactly = 1) { player.saveData() }
         assertFalse(coinpurseSaves.isSaving(playerUuid))
     }
@@ -403,30 +406,35 @@ class InventoryCloseListenerTest {
         asyncTasks[1].run() // the close, taken last, lands first
         asyncTasks[0].run()
 
-        assertEquals(
-            listOf(Balance(playerId, gold.id, balance = 4), Balance(playerId, silver.id, balance = 0)),
-            savedBalances
-        )
+        assertEquals(4, balance("gold"))
         assertFalse(coinpurseSaves.isSaving(playerUuid))
     }
 
     @Test
     fun `a failing save of the open coinpurse tells the player once until it closes`() {
-        every { balanceService.save(match { it.currencyId == gold.id }) } returns
-            Failure(ServiceFailure(GENERAL, "database unavailable", RuntimeException("database unavailable")))
+        db.connection.createStatement().use { it.execute("drop table `currencies_purse_seq`") }
         val messages = mutableListOf<String>()
         every { player.sendMessage(capture(messages)) } returns Unit
-        every { player.isOnline } returns true
 
         listener.saveOpen(player, listOf(coin(goldItem, 1)))
         listener.saveOpen(player, listOf(coin(goldItem, 2)))
         listener.saveOpen(player, listOf(coin(goldItem, 3)))
-        assertEquals(listOf("${RED}Failed to save balance for Gold: database unavailable"), messages)
+        assertEquals(1, messages.size)
 
         // The close save always tells the player, and a coinpurse opened later is told again.
         close(coinpurse(), listOf(coin(goldItem, 4)))
         assertEquals(2, messages.size)
         listener.saveOpen(player, listOf(coin(goldItem, 5)))
         assertEquals(3, messages.size)
+    }
+
+    @Test
+    fun `every save carries a number larger than the one before`() {
+        listener.saveOpen(player, listOf(coin(goldItem, 1)))
+        val first = journal.ledger.purseSeq(playerKey)
+        listener.saveOpen(player, listOf(coin(goldItem, 2)))
+        assertNotNull(receipts().purse)
+        assertTrue(journal.ledger.purseSeq(playerKey) > first)
+        assertEquals(2, balance("gold"))
     }
 }

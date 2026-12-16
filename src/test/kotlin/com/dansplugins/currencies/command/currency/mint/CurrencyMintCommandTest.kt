@@ -1,6 +1,6 @@
 package com.dansplugins.currencies.command.currency.mint
 
-import com.dansplugins.currencies.balance.Balance
+import com.dansplugins.currencies.journal.CoinLedger
 import com.dansplugins.currencies.coinpurse.CoinpurseSaves
 import org.bukkit.World
 import com.dansplugins.currencies.currency.CurrencyStatus
@@ -8,6 +8,7 @@ import com.dansplugins.currencies.currency.CurrencyUpdateRefusedException
 import com.dansplugins.currencies.persistence.WritesInFlight
 import com.dansplugins.factionsystem.failure.ServiceFailureType.RULES_VIOLATION
 import com.dansplugins.currencies.currency.stubUpdatesThroughSave
+import com.dansplugins.currencies.currency.stubReserveMintThroughSave
 import com.dansplugins.currencies.Currencies
 import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
@@ -63,6 +64,7 @@ class CurrencyMintCommandTest {
     // Changes to a currency go through CurrencyService.update / rename; see stubUpdatesThroughSave.
     init {
         currencyService.stubUpdatesThroughSave()
+        currencyService.stubReserveMintThroughSave()
     }
     private val playerService = plugin.medievalFactions.services.playerService
     private val bukkitCommand = mockk<Command>(relaxed = true)
@@ -609,16 +611,75 @@ class CurrencyMintCommandTest {
         every { inventory.containsAtLeast(any(), 2) } returns true
         every { inventory.removeItem(*anyVararg()) } returns hashMapOf()
         // The lookup at the start sees it active; by the time the minted total is saved it is retired.
-        every { currencyService.update(any(), any()) } answers {
-            try {
-                secondArg<(Currency) -> Currency>()(gold.copy(status = CurrencyStatus.RETIRED))
-                error("the change should have refused a retired currency")
-            } catch (e: CurrencyUpdateRefusedException) {
-                Failure(ServiceFailure(RULES_VIOLATION, e.message!!, e))
-            }
-        }
+        every { currencyService.reserveMint(any(), any(), any(), any()) } returns CoinLedger.Reservation.INACTIVE
         assertEquals(listOf("${RED}That currency is no longer active."), messagesSentBy(player(), "Gold", "2"))
         assertEquals(listOf(Material.GOLD_INGOT to 2), itemsGiven().map { it.type to it.amount })
+    }
+
+    /**
+     * #332: the coins and their receipt are given in one main-thread step, in that order, and the
+     * mint is settled in the database only afterwards.
+     */
+    @Test
+    fun `the coins are given, then recorded in the player's data, then the mint is settled`() {
+        config()
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        val order = mutableListOf<String>()
+        every { inventory.addItem(*anyVararg()) } answers { order += "give"; hashMapOf() }
+        val sync = mockk<com.dansplugins.currencies.listener.CoinpurseSyncListener>(relaxed = true)
+        every { plugin.coinpurseSync } returns sync
+        every { sync.flush(any()) } answers { order += "flush open coinpurse" }
+        val staged = mutableListOf<Pair<String, Int>>()
+        every { plugin.coinJournal.stageMint(any(), any(), any(), any()) } answers { order += "receipt"; staged += arg<String>(2) to arg<Int>(3); mockk(relaxed = true) }
+        every { plugin.coinJournal.finishMint(any()) } answers { order += "settle" }
+        every { currencyService.reserveMint(any(), any(), any(), any()) } answers { order += "reserve"; CoinLedger.Reservation.RESERVED }
+
+        messagesSentBy(player(), "Gold", "3")
+
+        assertEquals(listOf("reserve", "give", "flush open coinpurse", "receipt", "settle"), order)
+        assertEquals(listOf("gold" to 3), staged)
+    }
+
+    /** The coins are given but no receipt could be recorded: settled anyway, so that a restart cannot credit them a second time. */
+    @Test
+    fun `a receipt that cannot be recorded settles the mint, so a restart does not credit the coins again`() {
+        config()
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        every { plugin.coinJournal.stageMint(any(), any(), any(), any()) } throws IllegalStateException("no container")
+        val settled = mutableListOf<java.util.UUID>()
+        every { plugin.coinJournal.finishMint(any()) } answers { settled += firstArg<java.util.UUID>() }
+        every { currencyService.reserveMint(any(), any(), any(), any()) } returns CoinLedger.Reservation.RESERVED
+        messagesSentBy(player(), "Gold", "3")
+        assertEquals(1, settled.size)
+    }
+
+    /** The file is not on disk: left PENDING, so a crash before the next save puts the coins in the coinpurse instead. */
+    @Test
+    fun `a player file that could not be saved leaves the mint pending`() {
+        config()
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        every { plugin.coinJournal.stageMint(any(), any(), any(), any()) } throws com.dansplugins.currencies.journal.PlayerDataSaveException("disk full")
+        every { currencyService.reserveMint(any(), any(), any(), any()) } returns CoinLedger.Reservation.RESERVED
+        val settled = mutableListOf<java.util.UUID>()
+        every { plugin.coinJournal.finishMint(any()) } answers { settled += firstArg<java.util.UUID>() }
+        messagesSentBy(player(), "Gold", "3")
+        assertTrue(settled.isEmpty())
+    }
+
+    @Test
+    fun `no receipt is written for a mint that was refused`() {
+        config()
+        currencyLookupReturns(gold)
+        factionOwning(gold)
+        every { currencyService.reserveMint(any(), any(), any(), any()) } returns CoinLedger.Reservation.OVERFLOW
+        assertEquals(
+            listOf("${RED}No more of this currency can be minted: its minted total would exceed ${Int.MAX_VALUE}."),
+            messagesSentBy(player(), "Gold", "3")
+        )
+        verify(exactly = 0) { plugin.coinJournal.stageMint(any(), any(), any(), any()) }
     }
 
     /** Counted while recorded, so that a disable waits for the save instead of closing the database under it. */
@@ -674,13 +735,11 @@ class CurrencyMintCommandTest {
         every { plugin.server.getPlayer(playerUuid) } returns null
         every { inventory.containsAtLeast(any(), 4) } returns true
         every { inventory.removeItem(*anyVararg()) } returns hashMapOf()
-        val balanceService = plugin.services.balanceService
-        val playerId = MfPlayerId(playerUuid.toString())
-        every { balanceService.getBalance(playerId, gold.id) } returns Balance(playerId, gold.id, version = 3, balance = 10)
         var savingDuringCredit = false
-        every { balanceService.save(any()) } answers {
+        val credited = mutableListOf<UUID>()
+        every { plugin.coinJournal.ledger.creditMintToPurse(capture(credited)) } answers {
             savingDuringCredit = saves.isSaving(playerUuid)
-            Success(firstArg())
+            true
         }
 
         messagesSentBy(sender, "Gold", "4")
@@ -688,29 +747,10 @@ class CurrencyMintCommandTest {
         verify(exactly = 1) { inventory.removeItem(*anyVararg()) }
         verify(exactly = 0) { inventory.addItem(*anyVararg()) }
         assertEquals(gold.amount + 4, savedCurrency().amount)
-        verify(exactly = 1) { balanceService.save(Balance(playerId, gold.id, version = 3, balance = 14)) }
+        // The mint's own record is the one credited: the same row the total was reserved with.
+        verify(exactly = 1) { currencyService.reserveMint(gold.id, credited.single(), playerUuid.toString(), 4) }
         assertTrue(savingDuringCredit, "the coinpurse could have been opened before the coins were added")
         assertFalse(saves.isSaving(playerUuid))
-    }
-
-    @Test
-    fun `coins for a player with no stored balance start one, retrying a conflict`() {
-        config()
-        currencyLookupReturns(gold)
-        factionOwning(gold)
-        val sender = player()
-        every { sender.isOnline } returnsMany listOf(true, false)
-        every { plugin.server.getPlayer(playerUuid) } returns null
-        val balanceService = plugin.services.balanceService
-        val playerId = MfPlayerId(playerUuid.toString())
-        every { balanceService.getBalance(playerId, gold.id) } returnsMany listOf(null, Balance(playerId, gold.id, version = 1, balance = 2))
-        every { balanceService.save(match { it.version == 0 }) } returns
-            Failure(ServiceFailure(CONFLICT, "Invalid version: 0", Exception("Invalid version")))
-        every { balanceService.save(match { it.version == 1 }) } answers { Success(firstArg()) }
-
-        messagesSentBy(sender, "Gold", "5")
-
-        verify(exactly = 1) { balanceService.save(Balance(playerId, gold.id, version = 1, balance = 7)) }
     }
 
     @Test
