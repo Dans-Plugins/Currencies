@@ -143,7 +143,10 @@ class CoinJournal(
         var settled = 0
         // A receipt older than the rows kept for it (say, in a player file restored from an old
         // backup) must not rebuild a row that was long since pruned: its mint was settled ages ago.
+        // A row still PENDING (cut off by a crash, and the player stayed away since) is never pruned and
+        // is settled all the same: the receipt is dropped below, and the next join would credit the coins again.
         val (stale, live) = receipts.mints.partition { now - it.createdMillis > ROW_RETENTION_MILLIS }
+        stale.forEach { ledger.completeMint(it.id) }
         val raised = mutableSetOf<String>()
         for (mint in live) when (ledger.settleMintFromReceipt(playerId, mint, now)) {
             CoinLedger.Settlement.NOTHING -> Unit
@@ -158,13 +161,14 @@ class CoinJournal(
     }
 
     companion object {
+        /** Most mint receipts kept in a player's data once the settled ones have been trimmed. */
+        const val MAX_RECEIPTS = 64
+
         /**
          * How long a mint receipt stays in the player's data. It is only needed until the database
          * has the mint on disk, which H2 does within a second, so an hour is generous. Rows are
          * kept 30 days, which is what protects against a receipt coming back in a restored file.
          */
-        /** Most mint receipts kept in a player's data once the settled ones have been trimmed. */
-        const val MAX_RECEIPTS = 64
         const val RECEIPT_RETENTION_MILLIS = 60L * 60 * 1000
         const val ROW_RETENTION_MILLIS = 30L * 24 * 60 * 60 * 1000
     }

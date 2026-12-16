@@ -148,6 +148,22 @@ class ReconcileTest {
     }
 
     @Test
+    fun `a mint still pending when its receipt has grown too old is not credited a second time`() {
+        db.addCurrency("gold", 0)
+        val id = UUID.randomUUID()
+        ledger.reserveMint(id, alice, "gold", 5, now)
+        val receipt = MintReceipt(id, "gold", 5, now) // the coins were saved; the crash cut off finishMint
+        now += CoinJournal.ROW_RETENTION_MILLIS + 1   // and the player stayed away
+        val report = restart().reconcile(alice, Receipts(mints = listOf(receipt)))
+        assertEquals(setOf(id), report.forget)
+        // The receipt is gone from the player's data now, so the next join has only the database to go by.
+        val later = restart().reconcile(alice, Receipts())
+        assertTrue(later.mintsCredited.isEmpty())
+        assertEquals(0, db.balance(alice, "gold"))
+        assertEquals("DONE", ledger.mintState(id))
+    }
+
+    @Test
     fun `settled receipts older than the retention are reported for removal, younger ones are kept`() {
         db.addCurrency("gold", 0)
         val old = MintReceipt(UUID.randomUUID(), "gold", 1, now - CoinJournal.RECEIPT_RETENTION_MILLIS - 1)
