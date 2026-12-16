@@ -7,7 +7,9 @@ import com.dansplugins.currencies.currency.Currency
 import com.dansplugins.currencies.currency.CurrencyId
 import com.dansplugins.currencies.currency.CurrencyStatus.ACTIVE
 import com.dansplugins.currencies.currency.CurrencyUpdateRefusedException
-import com.dansplugins.currencies.balance.Balance
+import com.dansplugins.currencies.journal.CoinLedger
+import com.dansplugins.currencies.journal.PlayerDataSaveException
+import com.dansplugins.currencies.journal.PlayerReceiptFile
 import com.dansplugins.factionsystem.failure.ServiceFailureType.CONFLICT
 import com.dansplugins.factionsystem.failure.ServiceFailureType.NOT_FOUND
 import com.dansplugins.currencies.permission.MfCopies
@@ -25,6 +27,7 @@ import org.bukkit.command.TabCompleter
 import org.bukkit.entity.Player
 import org.bukkit.inventory.ItemStack
 import org.bukkit.plugin.IllegalPluginAccessException
+import java.util.UUID
 import java.util.logging.Level.SEVERE
 
 class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, TabCompleter {
@@ -114,11 +117,13 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
                 // Counted as in flight from here, so a disable waits for the saves below rather than
                 // closing the connection pool under them.
                 plugin.mintsInFlight.begin()
+                // Names this mint in the database and, once the coins are given, in the player's saved data.
+                val opId = UUID.randomUUID()
                 plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
                     // Anything thrown here (such as a NoSuchMethodError from a Medieval Factions API
                     // change) counts as a failed mint, so that the items taken above are handed back.
                     val recorded = try {
-                        recordMint(sender, mfPlayer, currency, amount, powerCostEnabled, powerCost)
+                        recordMint(sender, mfPlayer, currency, amount, powerCostEnabled, powerCost, opId)
                     } catch (e: Throwable) {
                         plugin.logger.log(SEVERE, "Failed to mint $amount ${currency.name}: $e", e)
                         sender.sendMessage("${RED}Something went wrong, so nothing was minted. Please tell a server administrator.")
@@ -137,8 +142,12 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
                                 if (recipient != null) {
                                     recipient.giveOrDrop(ItemStack(currency.item), amount)
                                     recipient.sendMessage("${GREEN}Minted $amount x ${currency.name}.")
+                                    // In this same step, so that no save of the player's data can hold the
+                                    // coins without the receipt: after a crash the receipt is what tells
+                                    // the next join that the coins were saved (#332).
+                                    recordCoinsGiven(recipient, currency, amount, opId)
                                 } else {
-                                    creditToCoinpurse(sender, currency, amount)
+                                    creditToCoinpurse(sender, currency, amount, opId)
                                 }
                             } else if (itemCostEnabled) {
                                 if (recipient != null) {
@@ -158,7 +167,7 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
                     } catch (e: IllegalPluginAccessException) {
                         // The plugin was disabled while the mint was saved, so nothing can be handed
                         // over any more. Logged with what was owed, so staff can make it good.
-                        val owed = if (recorded) "$amount x ${currency.name} (minted and recorded)"
+                        val owed = if (recorded) "$amount x ${currency.name} (minted and recorded as $opId; added to their coinpurse at their next join)"
                             else if (itemCostEnabled) "$amount x ${currency.item.type} (the item cost of a failed mint)"
                             else null
                         if (owed != null) {
@@ -192,7 +201,8 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
         currency: Currency,
         amount: Int,
         powerCostEnabled: Boolean,
-        powerCost: Double
+        powerCost: Double,
+        opId: UUID
     ): Boolean {
         val powerRequired = amount * powerCost
         if (powerCostEnabled) {
@@ -212,42 +222,85 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
                 }
             }
         }
-        if (saveMintedTotal(sender, currency.id, amount)) return true
+        if (saveMintedTotal(sender, currency.id, amount, opId)) return true
         if (powerCostEnabled) refundPower(snapshot, powerRequired)
         return false
     }
 
     /**
-     * Adds [amount] to the currency's minted total. The change goes through
-     * [com.dansplugins.currencies.currency.CurrencyService.update], which applies it to the latest
-     * stored currency and retries on a conflict, so a mint never builds on a stale copy, and a
-     * rename, description change or other mint saved at the same moment neither refuses it nor is
-     * overwritten by it (#296).
+     * Adds [amount] to the currency's minted total and records the mint as [opId], in one database
+     * transaction ([com.dansplugins.currencies.currency.CurrencyService.reserveMint]), so that a
+     * crash can never leave coins counted that no record accounts for: a restart either finds the
+     * coins' receipt in the player's saved data or puts the coins in their coinpurse (#332). A
+     * mint is an addition in the database, so a rename, description change or other mint saved at
+     * the same moment neither refuses it nor is overwritten by it (#296).
      */
-    private fun saveMintedTotal(sender: Player, currencyId: CurrencyId, amount: Int): Boolean {
-        val result = plugin.services.currencyService.update(currencyId) { current ->
-            if (current.status != ACTIVE) throw CurrencyUpdateRefusedException("That currency is no longer active.")
-            val total = try {
-                Math.addExact(current.amount, amount)
-            } catch (e: ArithmeticException) {
-                throw CurrencyUpdateRefusedException("No more of this currency can be minted: its minted total would exceed ${Int.MAX_VALUE}.")
-            }
-            current.copy(amount = total)
+    private fun saveMintedTotal(sender: Player, currencyId: CurrencyId, amount: Int, opId: UUID): Boolean {
+        val reservation = try {
+            plugin.services.currencyService.reserveMint(currencyId, opId, sender.uniqueId.toString(), amount)
+        } catch (e: Exception) {
+            sender.sendMessage("${RED}Failed to save currency.")
+            plugin.logger.log(SEVERE, "Failed to save currency: ${e.message}", e)
+            return false
         }
-        return when (result) {
-            is Success -> true
-            is Failure -> {
-                val reason = result.reason
-                when {
-                    reason.cause is CurrencyUpdateRefusedException -> sender.sendMessage("$RED${reason.cause.message}")
-                    reason.type == NOT_FOUND -> sender.sendMessage("${RED}That currency is no longer active.")
-                    else -> {
-                        sender.sendMessage("${RED}Failed to save currency.")
-                        plugin.logger.log(SEVERE, "Failed to save currency: ${reason.message}", reason.cause)
-                    }
+        when (reservation) {
+            CoinLedger.Reservation.RESERVED -> return true
+            CoinLedger.Reservation.OVERFLOW ->
+                sender.sendMessage("${RED}No more of this currency can be minted: its minted total would exceed ${Int.MAX_VALUE}.")
+            CoinLedger.Reservation.INACTIVE, CoinLedger.Reservation.NOT_FOUND ->
+                sender.sendMessage("${RED}That currency is no longer active.")
+        }
+        return false
+    }
+
+    /**
+     * Main thread, in the step that gave the coins: records them in the player's saved data and
+     * saves it, then settles the mint in the database on an async task.
+     */
+    private fun recordCoinsGiven(recipient: Player, currency: Currency, amount: Int, opId: UUID) {
+        try {
+            // If the coinpurse is open, its contents are recorded first: the save below writes the
+            // inventory, and coins just taken out of the coinpurse must not reach the file without
+            // their receipt.
+            plugin.coinpurseSync?.flush(recipient)
+            plugin.coinJournal.stageMint(PlayerReceiptFile(plugin, recipient), opId, currency.id.value, amount)
+        } catch (e: PlayerDataSaveException) {
+            // The receipt is in memory and the coins are given, but the file is not on disk. The mint
+            // stays PENDING on purpose: a crash before the next successful save leaves neither the
+            // coins nor the receipt in the file, and the next join adds the coins to the coinpurse;
+            // a later successful save holds both, and the next join settles the mint from the receipt.
+            plugin.logger.log(SEVERE, "The player data of ${recipient.name} could not be saved after minting $opId; the mint stays pending: ${e.message}", e)
+            return
+        } catch (e: Exception) {
+            // The coins are given but no receipt could be recorded. The mint is settled anyway, so that a
+            // restart cannot give the same coins a second time; the cost is that a crash before the
+            // player's next save would lose them, which is logged for the staff.
+            plugin.logger.log(
+                SEVERE,
+                "Minted $amount x ${currency.name} for ${recipient.name} (${recipient.uniqueId}) but could not record the receipt of mint $opId; " +
+                    "the mint is settled without one: ${e.message}",
+                e
+            )
+            settleMint(opId)
+            return
+        }
+        settleMint(opId)
+    }
+
+    private fun settleMint(opId: UUID) {
+        plugin.mintsInFlight.begin()
+        try {
+            plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
+                try {
+                    plugin.coinJournal.finishMint(opId)
+                } catch (e: Exception) {
+                    plugin.logger.log(SEVERE, "Failed to settle mint $opId: ${e.message}. The receipt in the player's data settles it at their next join.", e)
+                } finally {
+                    plugin.mintsInFlight.end()
                 }
-                false
-            }
+            })
+        } catch (e: Exception) {
+            plugin.mintsInFlight.end()
         }
     }
 
@@ -262,7 +315,7 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
      * balance, until the coins are added. A coinpurse save already pending from the player's
      * disconnect is waited for, so its total cannot overwrite the coins added here.
      */
-    private fun creditToCoinpurse(player: Player, currency: Currency, amount: Int) {
+    private fun creditToCoinpurse(player: Player, currency: Currency, amount: Int, opId: UUID) {
         val playerUuid = player.uniqueId
         plugin.coinpurseSaves.begin(playerUuid)
         val owed = "$amount x ${currency.name} (${currency.id.value}) minted by ${player.name} ($playerUuid), who left before they could be given"
@@ -270,7 +323,7 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
             plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
                 try {
                     plugin.coinpurseSaves.awaitOthers(playerUuid, COINPURSE_WAIT_MILLIS)
-                    if (addToBalance(MfPlayerId(playerUuid.toString()), currency.id, amount)) {
+                    if (plugin.coinJournal.ledger.creditMintToPurse(opId)) {
                         plugin.logger.info("Added $owed to their coinpurse.")
                     } else {
                         plugin.logger.severe("Could not add $owed to their coinpurse; they are owed these coins.")
@@ -285,28 +338,6 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
             plugin.coinpurseSaves.end(playerUuid)
             plugin.logger.log(SEVERE, "Could not add $owed to their coinpurse; they are owed these coins: ${e.message}", e)
         }
-    }
-
-    /** Adds [amount] to a stored balance, re-reading and retrying when another write landed first. */
-    private fun addToBalance(playerId: MfPlayerId, currencyId: CurrencyId, amount: Int): Boolean {
-        val balanceService = plugin.services.balanceService
-        repeat(BALANCE_ATTEMPTS) {
-            val current = balanceService.getBalance(playerId, currencyId)
-            val total = try {
-                Math.addExact(current?.balance ?: 0, amount)
-            } catch (e: ArithmeticException) {
-                return false
-            }
-            val balance = current?.copy(balance = total) ?: Balance(playerId, currencyId, balance = total)
-            when (val result = balanceService.save(balance)) {
-                is Success -> return true
-                is Failure -> if (result.reason.type != CONFLICT) {
-                    plugin.logger.log(SEVERE, "Failed to save balance: ${result.reason.message}", result.reason.cause)
-                    return false
-                }
-            }
-        }
-        return false
     }
 
     private fun refundPower(snapshot: MfPlayer, powerRequired: Double) {
@@ -359,6 +390,5 @@ class CurrencyMintCommand(private val plugin: Currencies) : CommandExecutor, Tab
         /** The most coins one `/currency mint` may make: a full inventory of 64-stacks. */
         const val MAX_MINT_AMOUNT = 36 * 64
         private const val COINPURSE_WAIT_MILLIS = 10_000L
-        private const val BALANCE_ATTEMPTS = 3
     }
 }

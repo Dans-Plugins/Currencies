@@ -1,6 +1,7 @@
 package com.dansplugins.currencies.currency
 
 import com.dansplugins.currencies.Currencies
+import com.dansplugins.currencies.journal.CoinLedger
 import com.dansplugins.factionsystem.faction.MfFactionId
 import com.dansplugins.factionsystem.failure.OptimisticLockingFailureException
 import com.dansplugins.factionsystem.failure.ServiceFailure
@@ -10,12 +11,14 @@ import dev.forkhandles.result4k.Result4k
 import dev.forkhandles.result4k.mapFailure
 import dev.forkhandles.result4k.resultFrom
 import org.bukkit.inventory.ItemStack
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.logging.Level
 
 class CurrencyService(
     private val plugin: Currencies,
-    private val repo: CurrencyRepository
+    private val repo: CurrencyRepository,
+    private val ledger: CoinLedger? = null
 ) {
 
     private val currenciesById: MutableMap<CurrencyId, Currency> = ConcurrentHashMap()
@@ -93,6 +96,21 @@ class CurrencyService(
         }
 
     /**
+     * Adds [amount] to currency [id]'s minted total and records the mint as [opId] for [playerId],
+     * in one database transaction (see [CoinLedger.reserveMint]), then refreshes the cached
+     * currency. Done under the same lock as [update], so a mint and a rename both land. A mint
+     * is a plain addition in the database, so it cannot conflict with another change to the
+     * currency; an unreadable database throws.
+     */
+    fun reserveMint(id: CurrencyId, opId: UUID, playerId: String, amount: Int): CoinLedger.Reservation =
+        synchronized(lockFor(id)) {
+            val ledger = requireNotNull(ledger) { "no coin ledger" }
+            val result = ledger.reserveMint(opId, playerId, id.value, amount, System.currentTimeMillis())
+            if (result == CoinLedger.Reservation.RESERVED) refresh(id)
+            result
+        }
+
+    /**
      * Renames currency [id] to [newName], unless another currency already holds that name (ignoring
      * case), in which case nothing is saved and the failure is a [ServiceFailureType.CONFLICT]. The
      * check and the save are made under the same lock as [create], so a rename and a creation (or
@@ -140,7 +158,7 @@ class CurrencyService(
     }
 
     /** Re-reads currency [id] from the database after a conflict, so the next attempt starts from what is stored. */
-    private fun refresh(id: CurrencyId) {
+    fun refresh(id: CurrencyId) {
         try {
             repo.getCurrency(id)?.let(::cache)
         } catch (e: Exception) {

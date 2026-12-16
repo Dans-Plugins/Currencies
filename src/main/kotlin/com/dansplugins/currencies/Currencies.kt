@@ -2,6 +2,9 @@ package com.dansplugins.currencies
 
 import com.dansplugins.currencies.balance.BalanceService
 import com.dansplugins.currencies.balance.JooqBalanceRepository
+import com.dansplugins.currencies.journal.CoinJournal
+import com.dansplugins.currencies.journal.CoinLedger
+import com.dansplugins.currencies.listener.CoinRecoveryListener
 import com.dansplugins.currencies.coinpurse.CoinpurseInventoryHolder
 import com.dansplugins.currencies.coinpurse.CoinpurseSaves
 import com.dansplugins.currencies.coinpurse.topInventoryOf
@@ -16,6 +19,7 @@ import com.dansplugins.currencies.permission.CurrenciesFactionPermissions
 import com.dansplugins.currencies.permission.CurrencyPermissionRepair
 import com.dansplugins.currencies.permission.MfCopies
 import com.dansplugins.currencies.persistence.WritesInFlight
+import com.dansplugins.currencies.persistence.migrateDatabase
 import com.dansplugins.currencies.service.Services
 import com.dansplugins.currencies.trace.TraceClient
 import com.dansplugins.currencies.trace.TraceReportingCommand
@@ -59,9 +63,16 @@ class Currencies : JavaPlugin() {
 
     /** Saves open coinpurses while disabling, when Bukkit no longer passes it events; see [closeOpenCoinpurses]. */
     private var inventoryCloseListener: InventoryCloseListener? = null
+    private var coinRecoveryListener: CoinRecoveryListener? = null
 
     /** `/currency mint` saves still running; waited for while disabling, see [awaitPendingWrites]. */
     val mintsInFlight = WritesInFlight()
+
+    /** Keeps coins exact across a crash: receipts in player data, and the database's record; see [CoinJournal]. */
+    lateinit var coinJournal: CoinJournal
+
+    /** Set once the listeners are registered; used to save an open coinpurse ahead of the delay. */
+    var coinpurseSync: CoinpurseSyncListener? = null
 
     // A no-op until the config has been read, so a command arriving before
     // onEnable() finishes has something safe to report to.
@@ -193,7 +204,7 @@ class Currencies : JavaPlugin() {
                 .baselineVersion("0")
                 .validateOnMigrate(false)
                 .load()
-            flyway.migrate()
+            migrateDatabase(flyway)
         } catch (e: Exception) {
             throw IllegalStateException("the database migration failed: ${e.message}", e)
         } finally {
@@ -215,7 +226,9 @@ class Currencies : JavaPlugin() {
         val currencyRepository = JooqCurrencyRepository(dsl)
         val balanceRepository = JooqBalanceRepository(dsl)
 
-        val currencyService = CurrencyService(this, currencyRepository)
+        val coinLedger = CoinLedger(dsl)
+        coinJournal = CoinJournal(coinLedger).also { it.seedFromDatabase() }
+        val currencyService = CurrencyService(this, currencyRepository, coinLedger)
         val balanceService = BalanceService(this, balanceRepository)
 
         services = Services(
@@ -281,7 +294,8 @@ class Currencies : JavaPlugin() {
             FactionDisbandListener(this),
             InventoryClickListener(this),
             closeListener,
-            CoinpurseSyncListener(this, closeListener),
+            CoinpurseSyncListener(this, closeListener).also { coinpurseSync = it },
+            CoinRecoveryListener(this).also { recovery -> coinRecoveryListener = recovery; recovery.recoverOnlinePlayers() },
             InventoryDragListener(this),
             InventoryMoveItemListener(this),
             PrepareAnvilListener(this),
@@ -294,6 +308,9 @@ class Currencies : JavaPlugin() {
 
     override fun onDisable() {
         trace.close()
+        // Retries wait on the scheduler, not on a thread; ending them lets the wait below finish at once.
+        coinRecoveryListener?.shutdown()
+        inventoryCloseListener?.shutdown()
         closeOpenCoinpurses()
         awaitPendingWrites()
         closeDataSource()

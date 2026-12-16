@@ -62,6 +62,14 @@ class CoinpurseSyncListener(
         }
     }
 
+    /**
+     * Saves the player's open coinpurse now, if one is open, instead of waiting out [DELAY_TICKS].
+     * Called before anything else of ours saves the player's data (a mint does): that save would
+     * otherwise write coins just taken out of the coinpurse into the file without their receipt,
+     * and a crash before the coinpurse's own save would copy them (#332).
+     */
+    fun flush(player: Player) = save(player)
+
     private fun save(player: Player) {
         scheduled.remove(player.uniqueId)
         // A coinpurse that closed meanwhile was saved by InventoryCloseListener. That includes a
@@ -81,7 +89,7 @@ class CoinpurseSyncListener(
     }
 
     companion object {
-        /** How long after a change the open coinpurse is saved: one second. */
+        /** How long after a change the open coinpurse is saved: one second. Each save writes the whole player file on the main thread (about 7 ms measured), so a shorter delay costs more than it protects. */
         const val DELAY_TICKS = 20L
     }
 }
