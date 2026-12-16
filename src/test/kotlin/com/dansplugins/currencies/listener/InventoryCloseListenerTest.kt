@@ -437,4 +437,89 @@ class InventoryCloseListenerTest {
         assertTrue(journal.ledger.purseSeq(playerKey) > first)
         assertEquals(2, balance("gold"))
     }
+
+    // ---- real disks (run by hand: see scripts/crash/real-disk-test.sh) -----------------------
+
+    /** What Paper's saveData does: write a temporary file, then move it over the player file. A failure is logged, never thrown. */
+    private fun paperSave(file: java.io.File, content: String) {
+        try {
+            val tmp = java.io.File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(content)
+            java.nio.file.Files.move(tmp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } catch (e: java.io.IOException) {
+            // logged by the server; the caller sees a normal return
+        }
+    }
+
+    private fun remount(dir: java.io.File, mode: String) {
+        val p = ProcessBuilder("mount", "-o", "remount,$mode", dir.path).redirectErrorStream(true).start()
+        assertEquals(0, p.waitFor(), p.inputStream.readBytes().decodeToString())
+    }
+
+    private fun onRealDisk(dir: java.io.File, save: (java.io.File) -> Unit): java.io.File {
+        val data = java.io.File(dir, "playerdata/$playerUuid.dat").also { it.parentFile.mkdirs(); it.writeText("old inventory") }
+        data.setLastModified(System.currentTimeMillis() - 60_000)
+        every { world.worldFolder } returns dir
+        every { plugin.server.worlds } returns listOf(world)
+        every { player.saveData() } answers { save(data) }
+        return data
+    }
+
+    @Test
+    fun `on a full disk no coin is copied or lost, the coinpurse stays closed, and it recovers once there is room`() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getenv("CS_FULL_DIR") != null, "needs the full tmpfs from the real-disk script")
+        val dir = java.io.File(System.getenv("CS_FULL_DIR")) // a tiny tmpfs, already full except for the player file
+        collectLater()
+        val data = onRealDisk(dir) { paperSave(it, "inventory with 7 coins".repeat(200)) }
+        val filler = java.io.File(dir, "filler")
+        try { java.io.FileOutputStream(filler).use { out -> val block = ByteArray(4096); while (true) out.write(block) } } catch (e: java.io.IOException) { /* full */ }
+        assertTrue(runCatching { java.io.File(dir, "probe").writeText("x".repeat(100_000)) }.isFailure, "the disk must be full")
+        java.io.File(dir, "probe").delete().also { /* a partial probe is removed so that only the filler holds the space */ }
+        val messages = mutableListOf<String>()
+        every { player.sendMessage(capture(messages)) } returns Unit
+
+        close(coinpurse(), listOf(coin(goldItem, 7)))
+
+        assertEquals("old inventory", data.readText(), "the disk still holds the older inventory")
+        assertEquals(0, balance("gold"), "and the database agrees with it: a crash now copies and loses nothing")
+        assertTrue(coinpurseSaves.isSaving(playerUuid))
+        assertEquals(1, messages.count { it.contains("could not save your player data") }, messages.toString())
+
+        later.removeAt(0).run() // five seconds on, still full: another try, no database write
+        assertEquals(0, balance("gold"))
+        assertEquals(1, later.size)
+
+        filler.delete()
+        later.removeAt(0).run()
+        assertTrue(data.readText().startsWith("inventory with 7 coins"))
+        assertEquals(7, balance("gold"))
+        assertFalse(coinpurseSaves.isSaving(playerUuid))
+    }
+
+    @Test
+    fun `on a read-only disk no coin is copied or lost and the coinpurse stays closed`() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getenv("CS_RO_DIR") != null, "needs the read-only tmpfs from the real-disk script")
+        val dir = java.io.File(System.getenv("CS_RO_DIR")) // a tmpfs mounted read-only, holding playerdata/<uuid>.dat
+        collectLater()
+        val data = java.io.File(dir, "playerdata/$playerUuid.dat").also { it.parentFile.mkdirs(); it.writeText("old inventory") }
+        data.setLastModified(System.currentTimeMillis() - 60_000)
+        remount(dir, "ro")
+        every { world.worldFolder } returns dir
+        every { plugin.server.worlds } returns listOf(world)
+        every { player.saveData() } answers { paperSave(data, "inventory with 7 coins") }
+
+        try {
+            close(coinpurse(), listOf(coin(goldItem, 7)))
+
+            assertEquals("old inventory", data.readText())
+            assertEquals(0, balance("gold"))
+            assertTrue(coinpurseSaves.isSaving(playerUuid))
+            assertEquals(1, later.size, "retried every five seconds")
+            later.removeAt(0).run()
+            assertEquals(0, balance("gold"))
+            assertEquals(1, later.size)
+        } finally {
+            remount(dir, "rw")
+        }
+    }
 }

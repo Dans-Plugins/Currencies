@@ -203,6 +203,10 @@ class Currencies : JavaPlugin() {
                 .baselineVersion("0")
                 .validateOnMigrate(false)
                 .load()
+            // MySQL and MariaDB cannot roll back DDL, so a migration that failed part way leaves a failed
+            // row in the history that makes every later start refuse with "contains a failed migration".
+            // Every statement of this plugin's scripts is safe to run again, so the row is cleared first.
+            flyway.repair()
             flyway.migrate()
         } catch (e: Exception) {
             throw IllegalStateException("the database migration failed: ${e.message}", e)

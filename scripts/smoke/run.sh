@@ -8,7 +8,9 @@
 #
 # Usage: scripts/smoke/run.sh [--jar PATH] [--suite smoke|adversarial] [--seed auto|always|never] [--keep]
 #
-#   --suite NAME   "smoke" (default): every command, two restarts. "adversarial": races, item abuse,
+#   --suite NAME   "killloop": adv-setup, then KILLS (default 10) rounds of SIGKILL in a storm of mints and coinpurse moves,
+#                  a conservation check after each restart; KILLLOOP_DISKFULL=1 (root) adds a final round with a full disk.
+#                  "smoke" (default): every command, two restarts. "adversarial": races, item abuse,
 #                  faction events, /stop and SIGKILL with coinpurses open, and a coin conservation
 #                  check after every scenario (see adversarial.js). The adversarial suite runs with
 #                  currencies.powerCostEnabled off unless SMOKE_POWER_COST=true.
@@ -61,8 +63,8 @@ while [ $# -gt 0 ]; do
 done
 
 log() { echo "[smoke] $*"; }
-case "$SUITE" in smoke|adversarial) ;; *) echo "unknown suite: $SUITE" >&2; exit 2 ;; esac
-if [ "$SUITE" = adversarial ]; then SMOKE_POWER_COST="${SMOKE_POWER_COST:-false}"; fi
+case "$SUITE" in smoke|adversarial|killloop) ;; *) echo "unknown suite: $SUITE" >&2; exit 2 ;; esac
+if [ "$SUITE" = adversarial ] || [ "$SUITE" = killloop ]; then SMOKE_POWER_COST="${SMOKE_POWER_COST:-false}"; fi
 # A throwaway test server has no business sending usage reports.
 export TRACE_USAGE_REPORTING="${TRACE_USAGE_REPORTING:-off}"
 
@@ -212,6 +214,46 @@ finish() {
   log "server directory kept at $SERVER"
   exit 1
 }
+
+if [ "$SUITE" = killloop ]; then
+  start_server
+  aphase adv-setup
+  for i in $(seq 1 "${KILLS:-10}"); do
+    log "kill-loop iteration $i"
+    aphase adv-kill-storm;    wait_server_exit
+    start_server
+    aphase adv-verify after-kill-storm
+    echo "{\"id\":\"loop.iteration\",\"n\":$i}" >> "$SMOKE_DIR/results.jsonl"
+  done
+  if [ "${KILLLOOP_DISKFULL:-0}" = 1 ]; then
+    # The player-data folder is put on a small tmpfs, which is filled a few seconds into one more storm.
+    stop_server
+    PD="$SERVER/world/playerdata"; [ -d "$PD" ] || PD="$SERVER/world/players/data"
+    [ -d "$PD" ] || { echo "no player data folder under $SERVER/world" >&2; exit 2; }
+    DISKTMP="$SMOKE_DIR/pd-copy"; rm -rf "$DISKTMP"; cp -a "$PD" "$DISKTMP"
+    mount -t tmpfs -o size=2m tmpfs "$PD" || { echo "mount failed (needs root)" >&2; exit 2; }
+    trap 'stop_server; umount "$PD" 2>/dev/null || true' EXIT
+    cp -a "$DISKTMP"/. "$PD"/
+    log "full-disk round: $PD is a 2 MB tmpfs"
+    start_server
+    aphase adv-kill-storm & STORM_PID=$!
+    sleep 4
+    dd if=/dev/zero of="$PD/filler" bs=64k 2>/dev/null || true
+    log "player-data disk full: $(df -k "$PD" | tail -1)"
+    wait "$STORM_PID" || true
+    wait_server_exit
+    rm -f "$PD/filler"
+    start_server
+    aphase adv-verify after-full-disk-storm
+    echo '{"id":"loop.fulldisk"}' >> "$SMOKE_DIR/results.jsonl"
+    stop_server
+    umount "$PD" 2>/dev/null || true
+    trap - EXIT
+  fi
+  stop_server
+  trap - EXIT
+  finish
+fi
 
 if [ "$SUITE" = adversarial ]; then
   start_server

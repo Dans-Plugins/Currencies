@@ -101,9 +101,7 @@ class ReviewMigrationRerunTest {
         JournalTestDb().use { db ->
             db.connection.createStatement().use { st ->
                 // JournalTestDb already ran V2 once; running its tables again is the re-run
-                sql.split(";").map(String::trim).filter(String::isNotEmpty).forEach { stmt ->
-                    if (!stmt.startsWith("create index")) st.execute(stmt)
-                }
+                sql.split(";").map(String::trim).filter(String::isNotEmpty).forEach(st::execute)
             }
         }
     }
