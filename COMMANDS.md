@@ -6,7 +6,7 @@ Every `/currency` command can also be run as `/currencies`, for example `/curren
 
 ### /currency balance
 
-**Description:** View how many coins of each currency are stored in your coinpurse. Every currency on the server is listed, with retired ones marked `[retired]`. Coins carried in your inventory are not counted.
+**Description:** View how many coins of each currency are stored in your coinpurse. Every currency on the server is listed, with retired ones marked `[retired]`. Coins carried in your inventory are not counted. While a coinpurse save is pending, it may show a note that the balances may be a moment out of date.
 **Permission:** `currencies.balance`
 **Usage:** `/currency balance`
 **Example:** `/currency balance`
@@ -107,7 +107,7 @@ A currency name containing spaces may be given either as-is or wrapped in double
 
 ### /coinpurse
 
-**Description:** Open your coinpurse inventory to store coins and take them out. When it is closed, the coins left in it are saved as your balance, and only coins of a currency can be put into it; anything else that ends up in it is dropped at your feet. If your balance does not fit when it opens, the coins that do not fit are dropped at your feet. The coinpurse does not open while it is already open, or for a moment after it is closed while its contents are still being saved.
+**Description:** Open your coinpurse inventory to store coins and take them out. When it is closed, the coins left in it are saved as your balance, and only coins of a currency can be put into it; anything else that ends up in it is dropped at your feet. If your balance does not fit when it opens, the coins that do not fit are dropped at your feet. While it is open, it is also saved about a second after each change, so a crash can cost at most the coins moved in the last moment; if that save fails, you are told once. The coinpurse does not open while it is already open, or for a moment after it is closed while its contents are still being saved. In that case it says "Your coinpurse is still being saved. Try again in a moment."; wait a moment and run the command again.
 **Aliases:** `/purse`, `/wallet`
 **Permission:** `currencies.coinpurse`
 **Usage:** `/coinpurse`

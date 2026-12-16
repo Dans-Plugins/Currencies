@@ -70,6 +70,7 @@ class InventoryCloseListenerTest {
     fun runScheduledTasksInline() {
         every { plugin.isEnabled } returns true
         every { plugin.coinpurseSaves } returns coinpurseSaves
+        every { plugin.server.getPlayer(playerUuid) } answers { if (player.isOnline) player else null }
         every { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) } answers {
             secondArg<Runnable>().run()
             mockk(relaxed = true)
@@ -295,6 +296,16 @@ class InventoryCloseListenerTest {
     }
 
     @Test
+    fun `the player's data is not saved from a stale Player after the player rejoined`() {
+        every { player.isOnline } returns true
+        every { plugin.server.getPlayer(playerUuid) } returns mockk<Player>(relaxed = true)
+
+        close(coinpurse(), listOf(coin(goldItem, 7)))
+
+        verify(exactly = 0) { player.saveData() }
+    }
+
+    @Test
     fun `a failure to save the player's data is logged and does not undo the balance`() {
         every { player.isOnline } returns true
         every { player.saveData() } throws IllegalStateException("disk full")
@@ -351,5 +362,71 @@ class InventoryCloseListenerTest {
         close(coinpurse(), listOf(live))
         verify { live.clone() }
         assertEquals(Balance(playerId, gold.id, balance = 9), savedBalances.first())
+    }
+
+    @Test
+    fun `saveOpen saves an open coinpurse's contents and the player's data without dropping anything`() {
+        val dirt = mockk<ItemStack>(relaxed = true) {
+            every { amount } returns 1
+            every { clone() } returns this
+        }
+        every { player.isOnline } returns true
+
+        listener.saveOpen(player, listOf(coin(goldItem, 6), dirt))
+
+        verify(exactly = 0) { world.dropItem(any(), any()) }
+        assertEquals(
+            listOf(Balance(playerId, gold.id, balance = 6), Balance(playerId, silver.id, balance = 0)),
+            savedBalances
+        )
+        verify(exactly = 1) { player.saveData() }
+        assertFalse(coinpurseSaves.isSaving(playerUuid))
+    }
+
+    /**
+     * A save of the open coinpurse and the save when it closes run on async threads and may land in
+     * either order. Each writes a total, so an older snapshot landing last would put back coins the
+     * player had since taken out.
+     */
+    @Test
+    fun `an older snapshot that lands after a newer one is not written`() {
+        val asyncTasks = mutableListOf<Runnable>()
+        every { plugin.server.scheduler.runTaskAsynchronously(plugin, any<Runnable>()) } answers {
+            asyncTasks += secondArg<Runnable>()
+            mockk(relaxed = true)
+        }
+
+        listener.saveOpen(player, listOf(coin(goldItem, 10)))
+        close(coinpurse(), listOf(coin(goldItem, 4)))
+        assertTrue(coinpurseSaves.isSaving(playerUuid))
+
+        asyncTasks[1].run() // the close, taken last, lands first
+        asyncTasks[0].run()
+
+        assertEquals(
+            listOf(Balance(playerId, gold.id, balance = 4), Balance(playerId, silver.id, balance = 0)),
+            savedBalances
+        )
+        assertFalse(coinpurseSaves.isSaving(playerUuid))
+    }
+
+    @Test
+    fun `a failing save of the open coinpurse tells the player once until it closes`() {
+        every { balanceService.save(match { it.currencyId == gold.id }) } returns
+            Failure(ServiceFailure(GENERAL, "database unavailable", RuntimeException("database unavailable")))
+        val messages = mutableListOf<String>()
+        every { player.sendMessage(capture(messages)) } returns Unit
+        every { player.isOnline } returns true
+
+        listener.saveOpen(player, listOf(coin(goldItem, 1)))
+        listener.saveOpen(player, listOf(coin(goldItem, 2)))
+        listener.saveOpen(player, listOf(coin(goldItem, 3)))
+        assertEquals(listOf("${RED}Failed to save balance for Gold: database unavailable"), messages)
+
+        // The close save always tells the player, and a coinpurse opened later is told again.
+        close(coinpurse(), listOf(coin(goldItem, 4)))
+        assertEquals(2, messages.size)
+        listener.saveOpen(player, listOf(coin(goldItem, 5)))
+        assertEquals(3, messages.size)
     }
 }

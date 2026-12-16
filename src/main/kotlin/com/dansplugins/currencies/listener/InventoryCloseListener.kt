@@ -17,10 +17,18 @@ import org.bukkit.event.EventHandler
 import org.bukkit.event.Listener
 import org.bukkit.event.inventory.InventoryCloseEvent
 import org.bukkit.inventory.ItemStack
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.logging.Level.SEVERE
 import java.util.logging.Level.WARNING
 
 class InventoryCloseListener(private val plugin: Currencies) : Listener {
+
+    /** Why a coinpurse is saved: it closed, or it is still open and was changed. */
+    private enum class SaveKind { CLOSE, OPEN }
+
+    /** Players already told that a save of their open coinpurse failed. Cleared when it closes. */
+    private val openSaveFailureNotified = ConcurrentHashMap.newKeySet<UUID>()
 
     @EventHandler
     fun onInventoryClose(event: InventoryCloseEvent) {
@@ -36,11 +44,28 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
             saveNow(player, items)
             return
         }
+        openSaveFailureNotified.remove(player.uniqueId)
+        saveAsync(player, items, SaveKind.CLOSE)
+    }
+
+    /**
+     * Saves [items], a snapshot of [player]'s still open coinpurse, as their balances on an async
+     * task, then writes their player data. This keeps the stored balance in step with the coinpurse
+     * while it is open, so that coins taken out of it are not also still in the stored balance if
+     * the server saves the player's inventory and then crashes before the coinpurse closes. Nothing
+     * is dropped: the coinpurse is still open.
+     */
+    fun saveOpen(player: Player, items: List<ItemStack>) {
+        saveAsync(player, items, SaveKind.OPEN)
+    }
+
+    private fun saveAsync(player: Player, items: List<ItemStack>, kind: SaveKind) {
         val playerUuid = player.uniqueId
         plugin.coinpurseSaves.begin(playerUuid)
+        val ticket = plugin.coinpurseSaves.ticket()
         try {
             plugin.server.scheduler.runTaskAsynchronously(plugin, Runnable {
-                saveCoinpurse(player, items, dropOnMainThread = true)
+                saveCoinpurse(player, items, ticket, kind, dropOnMainThread = true)
                 savePlayerData(player)
             })
         } catch (e: Exception) {
@@ -56,7 +81,8 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
      */
     fun saveNow(player: Player, items: List<ItemStack>) {
         plugin.coinpurseSaves.begin(player.uniqueId)
-        saveCoinpurse(player, items, dropOnMainThread = false)
+        val ticket = plugin.coinpurseSaves.ticket()
+        saveCoinpurse(player, items, ticket, SaveKind.CLOSE, dropOnMainThread = false)
     }
 
     /**
@@ -70,7 +96,9 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
     private fun savePlayerData(player: Player) {
         try {
             plugin.server.scheduler.runTask(plugin, Runnable {
-                if (!player.isOnline) return@Runnable // a player who left was saved on quit
+                // A player who left was saved on quit. One who left and rejoined has a new Player
+                // object; saving the old one would write its stale inventory.
+                if (plugin.server.getPlayer(player.uniqueId) !== player) return@Runnable
                 try {
                     player.saveData()
                 } catch (e: Exception) {
@@ -82,7 +110,24 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
         }
     }
 
-    private fun saveCoinpurse(player: Player, items: List<ItemStack>, dropOnMainThread: Boolean) {
+    private fun saveCoinpurse(player: Player, items: List<ItemStack>, ticket: Long, kind: SaveKind, dropOnMainThread: Boolean) {
+        try {
+            val wrote = plugin.coinpurseSaves.writeIfNewest(player.uniqueId, ticket) {
+                writeCoinpurse(player, items, kind, dropOnMainThread)
+            }
+            if (!wrote) {
+                // A newer snapshot was saved first, so this older one would put back a stale total.
+                plugin.logger.fine("Skipped an older coinpurse snapshot of ${player.name}")
+            }
+        } finally {
+            // Saves of one player run in turn, so an open save that failed while this close save
+            // waited has set its marker by now: clearing it here, too, leaves none behind.
+            if (kind == SaveKind.CLOSE) openSaveFailureNotified.remove(player.uniqueId)
+            plugin.coinpurseSaves.end(player.uniqueId)
+        }
+    }
+
+    private fun writeCoinpurse(player: Player, items: List<ItemStack>, kind: SaveKind, dropOnMainThread: Boolean) {
         try {
             val currencyService = plugin.services.currencyService
             val balanceService = plugin.services.balanceService
@@ -91,7 +136,7 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
             val newBalances = itemsByCurrency.mapValues { (_, items) ->
                 items.sumOf { it.amount }
             }
-            itemsByCurrency[null]?.let { notCoins ->
+            itemsByCurrency[null]?.takeIf { kind == SaveKind.CLOSE }?.let { notCoins ->
                 val drop = Runnable { notCoins.forEach { player.world.dropItem(player.location, it) } }
                 if (dropOnMainThread) plugin.server.scheduler.runTask(plugin, drop) else drop.run()
             }
@@ -100,20 +145,28 @@ class InventoryCloseListener(private val plugin: Currencies) : Listener {
                 val newBalance = newBalances[currency] ?: 0
                 try {
                     val failure = saveBalance(playerId, currency.id, newBalance) ?: return@forEach
-                    player.sendMessage("${RED}Failed to save balance for ${currency.name}: ${failure.message}")
+                    tellFailure(player, kind, "Failed to save balance for ${currency.name}: ${failure.message}")
                     plugin.logger.log(SEVERE, "Failed to save balance: ${failure.message}. ${lostCoins(player, currency, newBalance)}", failure.cause)
                 } catch (e: Exception) {
                     // One currency failing must not stop the others being saved.
-                    player.sendMessage("${RED}Failed to save balance for ${currency.name}: ${e.message}")
+                    tellFailure(player, kind, "Failed to save balance for ${currency.name}: ${e.message}")
                     plugin.logger.log(SEVERE, "Failed to save balance for ${currency.name} (${player.name}): ${e.message}. ${lostCoins(player, currency, newBalance)}", e)
                 }
             }
         } catch (e: Exception) {
-            player.sendMessage("${RED}Failed to save your coinpurse. The error has been logged for the server staff.")
+            tellFailure(player, kind, "Failed to save your coinpurse. The error has been logged for the server staff.")
             plugin.logger.log(SEVERE, "Failed to save the coinpurse of ${player.name}: ${e.message}", e)
-        } finally {
-            plugin.coinpurseSaves.end(player.uniqueId)
         }
+    }
+
+    /**
+     * Tells [player] a save failed. A save of the open coinpurse runs about once a second while it
+     * is changed, so it tells the player once per open coinpurse (the failure is logged every
+     * time); a save at close always tells them.
+     */
+    private fun tellFailure(player: Player, kind: SaveKind, message: String) {
+        if (kind == SaveKind.OPEN && !openSaveFailureNotified.add(player.uniqueId)) return
+        player.sendMessage("$RED$message")
     }
 
     /**

@@ -271,6 +271,7 @@ class Currencies : JavaPlugin() {
 
         CurrencyPermissionRepair(this).run()
 
+        val closeListener = InventoryCloseListener(this).also { inventoryCloseListener = it }
         registerListeners(
             MedievalFactionsDisableListener(this),
             BlockPlaceListener(this),
@@ -279,7 +280,8 @@ class Currencies : JavaPlugin() {
             FactionCreateListener(this),
             FactionDisbandListener(this),
             InventoryClickListener(this),
-            InventoryCloseListener(this).also { inventoryCloseListener = it },
+            closeListener,
+            CoinpurseSyncListener(this, closeListener),
             InventoryDragListener(this),
             InventoryMoveItemListener(this),
             PrepareAnvilListener(this),

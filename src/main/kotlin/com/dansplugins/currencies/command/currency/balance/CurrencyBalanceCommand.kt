@@ -33,6 +33,9 @@ class CurrencyBalanceCommand(private val plugin: Currencies) : CommandExecutor, 
                 val balance = balances[currency.id]?.balance ?: 0
                 sender.sendMessage("${ChatColor.GRAY}${currency.name}: $balance${if (currency.status == RETIRED) " ${RED}[retired]" else ""}")
             }
+            if (plugin.coinpurseSaves.isSaving(sender.uniqueId)) {
+                sender.sendMessage("${ChatColor.GRAY}Your coinpurse is still being saved; these balances may be a moment out of date.")
+            }
         }
         return true
     }
